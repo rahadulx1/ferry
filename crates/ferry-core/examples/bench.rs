@@ -114,16 +114,24 @@ fn verify(path: &std::path::Path, size: u64, pat: &Bytes) {
 
 /// Let the OS finish writing back earlier runs so they don't slow this one.
 fn settle() {
-    unsafe { libc::sync() };
+    #[cfg(unix)]
+    unsafe {
+        libc::sync()
+    };
     std::thread::sleep(Duration::from_millis(1500));
 }
 
-/// Process CPU time (user + system).
+/// Process CPU time (user + system); zero where not measured.
+#[cfg(unix)]
 fn cpu() -> Duration {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
     let tv = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
     tv(u.ru_utime) + tv(u.ru_stime)
+}
+#[cfg(not(unix))]
+fn cpu() -> Duration {
+    Duration::ZERO
 }
 
 fn opts(conns: u32) -> DownloadOptions {
