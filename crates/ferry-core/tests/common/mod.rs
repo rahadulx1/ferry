@@ -26,10 +26,19 @@ pub struct Srv {
     pub seen: std::sync::Mutex<Vec<HeaderMap>>,
 }
 
-pub struct Guard(Arc<Srv>);
+pub struct Guard(Arc<Srv>, std::sync::atomic::AtomicBool);
+impl Guard {
+    /// Idempotent: the server counts a request as finished when its last chunk is produced,
+    /// not when hyper later drops the body (which lags the client and made the cap test flaky).
+    fn release(&self) {
+        if !self.1.swap(true, Ordering::SeqCst) {
+            self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+        self.release();
     }
 }
 
@@ -74,7 +83,7 @@ pub async fn serve(State(s): State<Arc<Srv>>, headers: HeaderMap, method: axum::
     let data = s.body[start..end].to_vec();
     let now = s.inflight.fetch_add(1, Ordering::SeqCst) + 1;
     s.max_inflight.fetch_max(now, Ordering::SeqCst);
-    let guard = Guard(s.clone());
+    let guard = Guard(s.clone(), Default::default());
     let delay = s.chunk_delay_ms + if start < total / 8 { s.slow_head_ms.load(Ordering::SeqCst) } else { 0 };
     let guard = Arc::new(guard);
     let stream = futures_util::stream::unfold(0usize, move |off| {
@@ -88,6 +97,9 @@ pub async fn serve(State(s): State<Arc<Srv>>, headers: HeaderMap, method: axum::
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
             let e = (off + 16 * 1024).min(data.len());
+            if e == data.len() {
+                _g.release();
+            }
             Some((Ok::<_, std::io::Error>(data[off..e].to_vec()), e))
         }
     });
