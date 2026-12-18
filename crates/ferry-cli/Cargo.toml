@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 ferry-core = { path = "../ferry-core" }
 ferry-ipc = { path = "../ferry-ipc" }
+ferry-yt = { path = "../ferry-yt" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"

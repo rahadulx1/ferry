@@ -243,3 +243,59 @@ async fn pattern_import_and_export() {
     // export to stdout
     assert_eq!(text(&ferry_async(&dir, &["export"]).await), exported);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn youtube_downloads_run_through_a_fake_yt_dlp() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, dl, tools) = (tmp("yt"), tmp("yt-dl"), tmp("yt-tools"));
+    let script = |name: &str, body: &str| {
+        let p = tools.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let yt = script(
+        "yt-dlp",
+        r#"case "$1" in
+  -J) echo '{"id":"v1","title":"Clip","formats":[{"format_id":"137","ext":"mp4","vcodec":"avc1","acodec":"none","height":1080,"fps":30,"tbr":4000,"filesize":1000000},{"format_id":"140","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2","abr":129,"filesize":100000}]}'; exit 0;;
+esac
+prev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then out="$a"; fi; prev="$a"; done
+file=$(printf '%s' "$out" | sed 's/%(title)s/Clip/; s/%(ext)s/mp3/')
+echo "ferry-progress:10:100:NA:5:1"
+head -c 2048 /dev/zero > "$file"
+echo "ferry-file:$file""#,
+    );
+    let deno = script("deno", "echo 'deno 2.1.4'");
+    std::fs::write(dir.join("settings.toml"), format!("download_dir = {:?}\n", dl.to_string_lossy())).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_ferry"))
+        .arg("--data-dir")
+        .arg(&dir)
+        .arg("daemon")
+        .env("FERRY_YT_DLP", &yt)
+        .env("FERRY_DENO", &deno)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _d = Daemon(child);
+    for _ in 0..100 {
+        if ferry_async(&dir, &["status"]).await.status.success() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let o = ferry_async(&dir, &["yt", "https://www.youtube.com/watch?v=v1", "--info"]).await;
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let info: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(info["video"][0]["label"], "1080p");
+
+    let o = ferry_async(&dir, &["yt", "https://www.youtube.com/watch?v=v1", "--format", "mp3-320"]).await;
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Creative Commons"), "terms notice shown");
+    let done = wait_status(&dir, 1, "completed").await;
+    assert!(done["save_path"].as_str().unwrap().ends_with("Music/Clip.mp3"), "{done}");
+
+    let o = ferry_async(&dir, &["yt", "https://www.youtube.com/watch?v=v1", "--format", "weird"]).await;
+    assert!(!o.status.success());
+}

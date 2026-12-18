@@ -648,6 +648,7 @@ dependencies = [
  "clap",
  "ferry-core",
  "ferry-ipc",
+ "ferry-yt",
  "futures-util",
  "serde_json",
  "tokio",

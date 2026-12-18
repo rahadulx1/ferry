@@ -48,8 +48,11 @@ pub fn explain_error(stderr: &str) -> String {
 
 /// Runs yt-dlp for `youtube` downloads.
 pub struct YtRunner {
-    sidecars: Sidecars,
+    locate: Locator,
 }
+
+/// Finds the sidecars each time they are needed, so a freshly installed yt-dlp works without a restart.
+pub type Locator = Arc<dyn Fn() -> Sidecars + Send + Sync>;
 
 impl YtRunner {
     async fn run_job(sidecars: Sidecars, job: ExternalJob) -> ferry_core::Result<PathBuf> {
@@ -113,7 +116,7 @@ impl YtRunner {
 
 impl ExternalRunner for YtRunner {
     fn run(&self, job: ExternalJob) -> BoxFuture<'static, ferry_core::Result<PathBuf>> {
-        let sc = self.sidecars.clone();
+        let sc = (self.locate)();
         Box::pin(Self::run_job(sc, job))
     }
 }
@@ -132,7 +135,7 @@ pub struct YtRequest {
 
 #[derive(Clone)]
 pub struct YtService {
-    sidecars: Sidecars,
+    locate: Locator,
 }
 
 fn sanitize_title(t: &str) -> String {
@@ -141,17 +144,22 @@ fn sanitize_title(t: &str) -> String {
 
 impl YtService {
     pub fn new(sidecars: Sidecars) -> Self {
-        Self { sidecars }
+        Self { locate: Arc::new(move || sidecars.clone()) }
     }
-    pub fn sidecars(&self) -> &Sidecars {
-        &self.sidecars
+    /// Look for the sidecars in `bin_dir` and on PATH on every use.
+    pub fn locating(bin_dir: PathBuf) -> Self {
+        Self { locate: Arc::new(move || Sidecars::from_env(&bin_dir)) }
+    }
+    pub fn sidecars(&self) -> Sidecars {
+        (self.locate)()
     }
     pub fn runner(&self) -> Arc<YtRunner> {
-        Arc::new(YtRunner { sidecars: self.sidecars.clone() })
+        Arc::new(YtRunner { locate: self.locate.clone() })
     }
 
     pub async fn installed_version(&self) -> Result<String> {
-        let bin = self.sidecars.require_yt_dlp()?;
+        let sc = self.sidecars();
+        let bin = sc.require_yt_dlp()?;
         let o = tokio::process::Command::new(bin).arg("--version").stdin(std::process::Stdio::null()).output().await?;
         if !o.status.success() {
             return Err(Error::Tool("yt-dlp --version failed".into()));
@@ -161,10 +169,11 @@ impl YtService {
 
     /// `yt-dlp -J`: everything the quality picker shows.
     pub async fn info(&self, url: &str, cookies_from_browser: Option<&str>) -> Result<VideoInfo> {
-        let bin = self.sidecars.require_yt_dlp()?;
+        let sc = self.sidecars();
+        let bin = sc.require_yt_dlp()?;
         let mut cmd = tokio::process::Command::new(bin);
         cmd.args(info_args(url, cookies_from_browser)).stdin(std::process::Stdio::null()).kill_on_drop(true);
-        if let Some(d) = &self.sidecars.deno {
+        if let Some(d) = &sc.deno {
             cmd.arg("--js-runtimes").arg(format!("deno:{}", d.display()));
         }
         let o = tokio::time::timeout(Duration::from_secs(120), cmd.output())
@@ -179,8 +188,9 @@ impl YtService {
     /// Read the page, then add one download per video (one per selected item for playlists).
     /// Returns the new download ids in order.
     pub async fn add(&self, manager: &Manager, req: &YtRequest) -> Result<Vec<i64>> {
-        self.sidecars.require_yt_dlp()?;
-        check_deno(&self.sidecars).await?;
+        let sc = self.sidecars();
+        sc.require_yt_dlp()?;
+        check_deno(&sc).await?;
         let info = self.info(&req.url, req.options.cookies_from_browser.as_deref()).await?;
         let ext = req.options.choice.extension();
         let mut jobs: Vec<(String, String, Options)> = Vec::new();

@@ -44,6 +44,29 @@ pub enum Request {
     Import { text: String, params: AddParams },
     /// All download URLs as an importable text list.
     Export,
+    /// Read a YouTube (yt-dlp) page: title, chapters, real resolutions and bitrates.
+    YtInfo { url: String, cookies_from_browser: Option<String> },
+    /// Add a YouTube download (one per selected playlist item).
+    AddYoutube(YtParams),
+    /// Check for a newer yt-dlp now (the service also checks daily) and install it.
+    YtUpdate { force: bool },
+}
+
+/// `format` is one of `mp4-best`, `mp4-compatible`, `mp4-<height>`, `mp3-best`, `mp3-320`, `audio-original`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct YtParams {
+    pub url: String,
+    pub format: String,
+    pub subtitle_langs: Vec<String>,
+    /// Save subtitles as `.srt` instead of embedding them.
+    pub subtitles_srt: bool,
+    pub cookies_from_browser: Option<String>,
+    /// Playlist positions (1-based); `None` = everything.
+    pub items: Option<Vec<usize>>,
+    pub dir: Option<String>,
+    pub queue_id: Option<i64>,
+    pub start: bool,
 }
 
 /// A URL a batch could not add, with the reason.
@@ -84,6 +107,8 @@ pub enum Response {
     Added { id: i64 },
     AddedMany { ids: Vec<i64>, failed: Vec<FailedAdd> },
     Text { text: String },
+    /// `yt-dlp -J` digest for the quality picker (see ferry-yt `VideoInfo`).
+    YtInfo { info: serde_json::Value },
     Downloads { downloads: Vec<DownloadInfo> },
     Event { event: EventMsg },
     Error { message: String },

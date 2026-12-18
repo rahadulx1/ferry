@@ -1,10 +1,11 @@
 //! `yt-dlp -J` output -> the data the quality picker needs.
 use crate::{Error, Result};
+use serde::Serialize;
 use serde_json::Value;
 
 pub use crate::args::info_args;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Chapter {
     pub title: String,
     pub start: f64,
@@ -12,7 +13,7 @@ pub struct Chapter {
 }
 
 /// One row of the Video (MP4) tab: a real resolution the upload offers.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct VideoOption {
     pub height: u32,
     /// 60 for anything above 30 fps, else the frame rate when known.
@@ -31,7 +32,7 @@ pub struct VideoOption {
 }
 
 /// One row of the Audio (MP3) tab.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AudioOption {
     pub format_id: String,
     pub abr: f64,
@@ -40,7 +41,7 @@ pub struct AudioOption {
     pub approx_size: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PlaylistEntry {
     /// 1-based position in the playlist.
     pub index: usize,
@@ -50,7 +51,7 @@ pub struct PlaylistEntry {
     pub duration_secs: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct VideoInfo {
     pub id: String,
     pub title: String,

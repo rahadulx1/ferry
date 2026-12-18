@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use ferry_cli::format::{human, parse_rate, table};
-use ferry_ipc::{endpoint_path, AddParams, Client, EventMsg, Request, Response};
+use ferry_ipc::{endpoint_path, AddParams, Client, EventMsg, Request, Response, YtParams};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -39,6 +39,37 @@ enum Cmd {
     },
     /// Write all download URLs as a list (to FILE, or stdout)
     Export { file: Option<PathBuf> },
+    /// Download a YouTube video or playlist (needs the yt-dlp and Deno components)
+    Yt {
+        url: String,
+        /// Print the quality picker data (resolutions, bitrates, chapters) as JSON and exit
+        #[arg(long)]
+        info: bool,
+        /// mp4-best, mp4-compatible, mp4-<height>, mp3-best, mp3-320 or audio-original
+        #[arg(long, default_value = "mp4-best")]
+        format: String,
+        /// Subtitle languages, comma separated (embedded in MP4)
+        #[arg(long, value_delimiter = ',')]
+        subs: Vec<String>,
+        /// Save subtitles as .srt instead of embedding
+        #[arg(long)]
+        subs_srt: bool,
+        /// Use the login cookies of this browser (chrome, firefox, ...)
+        #[arg(long)]
+        cookies_from_browser: Option<String>,
+        /// Playlist positions to download, e.g. 1,3,5 (default: all)
+        #[arg(long, value_delimiter = ',')]
+        items: Option<Vec<usize>>,
+        #[arg(long)]
+        dir: Option<String>,
+        #[arg(long)]
+        later: bool,
+    },
+    /// Install or update the yt-dlp component now
+    YtUpdate {
+        #[arg(long)]
+        force: bool,
+    },
     /// List downloads
     List {
         #[arg(long)]
@@ -201,6 +232,41 @@ async fn run(cli: Cli) -> Res<()> {
                     Some(f) => std::fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()))?,
                     None => print!("{text}"),
                 }
+            }
+        }
+        Cmd::Yt { url, info, format, subs, subs_srt, cookies_from_browser, items, dir: save_dir, later } => {
+            if info {
+                if let Response::YtInfo { info } =
+                    connect(&dir).await?.request(&Request::YtInfo { url, cookies_from_browser }).await?
+                {
+                    println!("{}", serde_json::to_string_pretty(&info)?);
+                }
+                return Ok(());
+            }
+            eprintln!("{}", ferry_yt::TERMS_NOTICE);
+            let save_dir = save_dir.map(|d| std::path::absolute(&d).map(|p| p.to_string_lossy().into_owned())).transpose()?;
+            let r = connect(&dir)
+                .await?
+                .request(&Request::AddYoutube(YtParams {
+                    url,
+                    format,
+                    subtitle_langs: subs,
+                    subtitles_srt: subs_srt,
+                    cookies_from_browser,
+                    items,
+                    dir: save_dir,
+                    queue_id: None,
+                    start: !later,
+                }))
+                .await?;
+            if let Response::AddedMany { ids, .. } = r {
+                let ids: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
+                println!("added {}", ids.join(" "));
+            }
+        }
+        Cmd::YtUpdate { force } => {
+            if let Response::Text { text } = connect(&dir).await?.request(&Request::YtUpdate { force }).await? {
+                println!("{text}");
             }
         }
         Cmd::List { json } => {
