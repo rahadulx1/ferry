@@ -1,0 +1,384 @@
+//! Download manager: owns the store, the queues and the running tasks.
+//! The app, the CLI daemon and tests all drive downloads through this type.
+use crate::category::classify;
+use crate::checksum::Checksum;
+use crate::download::{download, DownloadOptions, Progress};
+use crate::hosts::HostLimits;
+use crate::limiter::Limiter;
+use crate::net::NetOptions;
+use crate::probe::probe;
+use crate::settings::Settings;
+use crate::store::{DownloadRow, SavedHeaders, Status, Store};
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::broadcast;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    Added { id: i64 },
+    Status { id: i64, status: Status, error: Option<String> },
+    Progress { id: i64, downloaded: u64, total: Option<u64>, speed_bps: u64 },
+    Removed { id: i64 },
+    /// A queue has nothing left to run; the app layer performs `after_finish`.
+    QueueFinished { queue_id: i64, after_finish: String },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AddRequest {
+    pub url: String,
+    pub referrer: Option<String>,
+    pub file_name: Option<String>,
+    pub dir: Option<PathBuf>,
+    pub queue_id: Option<i64>,
+    pub connections: Option<u32>,
+    pub speed_limit: Option<u64>,
+    pub checksum: Option<String>,
+    pub cookies: Option<String>,
+    pub user_agent: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub basic_auth: Option<(String, String)>,
+    /// Queue it to run now (otherwise it is added paused).
+    pub start: bool,
+}
+
+#[derive(Clone, Default)]
+struct RunOpts {
+    connections: Option<u32>,
+    speed_limit: Option<u64>,
+    checksum: Option<Checksum>,
+    basic_auth: Option<(String, String)>,
+}
+
+struct Inner {
+    store: Store,
+    settings: RwLock<Settings>,
+    hosts: Arc<HostLimits>,
+    limiter: Arc<Limiter>,
+    running: Mutex<HashMap<i64, Arc<AtomicBool>>>,
+    live: Mutex<HashMap<i64, (u64, Option<u64>, u64)>>,
+    run_opts: Mutex<HashMap<i64, RunOpts>>,
+    sched: tokio::sync::Mutex<()>,
+    events: broadcast::Sender<Event>,
+    backoff_base: Duration,
+}
+
+#[derive(Clone)]
+pub struct Manager(Arc<Inner>);
+
+fn sanitize(name: &str) -> String {
+    let n: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c }).collect();
+    let n = n.trim().trim_start_matches('.').to_owned();
+    if n.is_empty() { "download".into() } else { n }
+}
+
+fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let taken = |p: &Path| {
+        p.exists() || p.with_file_name(format!("{}.ferry", p.file_name().unwrap().to_string_lossy())).exists()
+    };
+    let first = dir.join(name);
+    if !taken(&first) {
+        return first;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) => (s.to_owned(), format!(".{e}")),
+        None => (name.to_owned(), String::new()),
+    };
+    (1..).map(|i| dir.join(format!("{stem} ({i}){ext}"))).find(|p| !taken(p)).unwrap()
+}
+
+impl Manager {
+    /// Open (or create) the app-data directory: `ferry.db` and `settings.toml`.
+    /// Downloads interrupted by a crash or reboot are re-queued and resumed.
+    pub async fn open(data_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(data_dir)?;
+        let settings = Settings::load(&data_dir.join("settings.toml"))?;
+        let store = Store::open(&data_dir.join("ferry.db")).await?;
+        Self::with_store(store, settings).await
+    }
+
+    pub async fn with_store(store: Store, settings: Settings) -> Result<Self> {
+        store.seed(&settings.download_dir, settings.max_parallel).await?;
+        for d in store.list().await? {
+            if d.status == Status::Downloading {
+                store.set_status(d.id, Status::Queued, None).await?;
+            }
+        }
+        let (tx, _) = broadcast::channel(1024);
+        let m = Manager(Arc::new(Inner {
+            hosts: Arc::new(HostLimits::new(settings.per_host_cap)),
+            limiter: Arc::new(Limiter::new(settings.speed_limit)),
+            store,
+            settings: RwLock::new(settings),
+            running: Default::default(),
+            live: Default::default(),
+            run_opts: Default::default(),
+            sched: tokio::sync::Mutex::new(()),
+            events: tx,
+            backoff_base: Duration::from_secs(1),
+        }));
+        m.kick().await?;
+        Ok(m)
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.0.store
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.0.events.subscribe()
+    }
+    pub fn settings(&self) -> Settings {
+        self.0.settings.read().unwrap().clone()
+    }
+    /// Global speed limit in bytes/sec (0 = unlimited), effective immediately.
+    pub fn set_speed_limit(&self, bps: u64) {
+        self.0.settings.write().unwrap().speed_limit = bps;
+        self.0.limiter.set_rate(bps);
+    }
+    fn emit(&self, e: Event) {
+        let _ = self.0.events.send(e);
+    }
+
+    pub async fn add(&self, req: AddRequest) -> Result<i64> {
+        let settings = self.settings();
+        let net = NetOptions {
+            headers: req.headers.clone(),
+            referrer: req.referrer.clone(),
+            user_agent: req.user_agent.clone().or(settings.user_agent.clone()),
+            cookies: req.cookies.clone(),
+            basic_auth: req.basic_auth.clone(),
+            proxy: settings.proxy.clone(),
+        };
+        let checksum = req.checksum.as_deref().map(Checksum::parse).transpose()?;
+        let client = net.build_client()?;
+        let info = probe(&client, &req.url, &net).await?;
+        let file_name = sanitize(&req.file_name.clone().unwrap_or(info.file_name.clone()));
+        let cats = self.0.store.categories().await?;
+        let cat = classify(&cats, &file_name);
+        let dir = req
+            .dir
+            .clone()
+            .or_else(|| cat.map(|c| PathBuf::from(&c.folder)))
+            .unwrap_or(settings.download_dir.clone());
+        std::fs::create_dir_all(&dir)?;
+        let path = unique_path(&dir, &file_name);
+        let final_name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let queue_id = req.queue_id.unwrap_or(1);
+        let id = self
+            .0
+            .store
+            .add_download(
+                &req.url,
+                req.referrer.as_deref(),
+                &final_name,
+                &path.to_string_lossy(),
+                info.size,
+                cat.map(|c| c.id),
+                queue_id,
+                info.etag.as_deref(),
+                info.last_modified.as_deref(),
+            )
+            .await?;
+        self.0
+            .store
+            .set_headers(id, &SavedHeaders { cookies: req.cookies, user_agent: net.user_agent, extra: req.headers })
+            .await?;
+        self.0.run_opts.lock().unwrap().insert(
+            id,
+            RunOpts { connections: req.connections, speed_limit: req.speed_limit, checksum, basic_auth: req.basic_auth },
+        );
+        self.emit(Event::Added { id });
+        if req.start {
+            self.resume(id).await?;
+        }
+        Ok(id)
+    }
+
+    /// Queue a paused or failed download. It starts when its queue has a free slot.
+    pub async fn resume(&self, id: i64) -> Result<()> {
+        let d = self.0.store.get(id).await?;
+        if d.status == Status::Completed || self.0.running.lock().unwrap().contains_key(&id) {
+            return Ok(());
+        }
+        self.set_status(id, Status::Queued, None).await?;
+        self.kick().await
+    }
+
+    pub async fn pause(&self, id: i64) -> Result<()> {
+        let flag = self.0.running.lock().unwrap().get(&id).cloned();
+        match flag {
+            Some(f) => f.store(true, Ordering::SeqCst), // the task records Paused
+            None => {
+                let d = self.0.store.get(id).await?;
+                if d.status == Status::Queued {
+                    self.set_status(id, Status::Paused, None).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn pause_all(&self) -> Result<()> {
+        for d in self.0.store.list().await? {
+            if matches!(d.status, Status::Queued | Status::Downloading) {
+                self.pause(d.id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace an expired link; segments continue if the file is unchanged.
+    pub async fn refresh_url(&self, id: i64, url: &str) -> Result<()> {
+        self.0.store.set_url(id, url).await?;
+        self.resume(id).await
+    }
+
+    pub async fn remove(&self, id: i64, delete_files: bool) -> Result<()> {
+        let d = self.0.store.get(id).await?;
+        let flag = self.0.running.lock().unwrap().get(&id).cloned();
+        if let Some(f) = flag {
+            f.store(true, Ordering::SeqCst);
+            for _ in 0..250 {
+                if !self.0.running.lock().unwrap().contains_key(&id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let p = PathBuf::from(&d.save_path);
+        let sib = |ext: &str| PathBuf::from(format!("{}{ext}", d.save_path));
+        let _ = std::fs::remove_file(sib(".ferry"));
+        let _ = std::fs::remove_file(sib(".ferry.json"));
+        if delete_files {
+            let _ = std::fs::remove_file(p);
+        }
+        self.0.store.delete(id).await?;
+        self.0.run_opts.lock().unwrap().remove(&id);
+        self.emit(Event::Removed { id });
+        Ok(())
+    }
+
+    /// All downloads, with live progress overlaid on running ones.
+    pub async fn list(&self) -> Result<Vec<DownloadRow>> {
+        let mut rows = self.0.store.list().await?;
+        let live = self.0.live.lock().unwrap();
+        for r in rows.iter_mut() {
+            if r.status == Status::Downloading {
+                if let Some((done, total, _)) = live.get(&r.id) {
+                    r.downloaded = *done;
+                    r.size = total.or(r.size);
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    async fn set_status(&self, id: i64, status: Status, error: Option<String>) -> Result<()> {
+        self.0.store.set_status(id, status, error.as_deref()).await?;
+        self.emit(Event::Status { id, status, error });
+        Ok(())
+    }
+
+    /// Start queued downloads up to each queue's `max_parallel`.
+    fn kick(&self) -> futures_util::future::BoxFuture<'_, Result<()>> {
+        // boxed: kick -> run -> kick is recursive, and the explicit `Send` breaks the cycle
+        Box::pin(self.kick_inner())
+    }
+
+    async fn kick_inner(&self) -> Result<()> {
+        let _guard = self.0.sched.lock().await;
+        for q in self.0.store.queues().await? {
+            let rows: Vec<_> = self.0.store.list().await?.into_iter().filter(|d| d.queue_id == q.id).collect();
+            let mut running = rows.iter().filter(|d| d.status == Status::Downloading).count() as u32;
+            for d in rows.iter().filter(|d| d.status == Status::Queued) {
+                if running >= q.max_parallel {
+                    break;
+                }
+                running += 1;
+                self.set_status(d.id, Status::Downloading, None).await?;
+                let flag = Arc::new(AtomicBool::new(false));
+                self.0.running.lock().unwrap().insert(d.id, flag.clone());
+                let this = self.clone();
+                let id = d.id;
+                tokio::spawn(async move { this.run(id, flag).await });
+            }
+        }
+        Ok(())
+    }
+
+    async fn run(self, id: i64, cancel: Arc<AtomicBool>) {
+        let result = self.run_inner(id, cancel).await;
+        let (status, err) = match &result {
+            Ok(()) => (Status::Completed, None),
+            Err(Error::Cancelled) => (Status::Paused, None),
+            Err(e) => (Status::Failed, Some(e.to_string())),
+        };
+        let last = self.0.live.lock().unwrap().remove(&id);
+        if let Some((done, total, _)) = last {
+            let _ = self.0.store.set_progress(id, done, total).await;
+        }
+        if status == Status::Completed {
+            if let Ok(d) = self.0.store.get(id).await {
+                let _ = self.0.store.set_progress(id, d.size.unwrap_or(d.downloaded), d.size).await;
+            }
+        }
+        let _ = self.set_status(id, status, err).await;
+        self.0.running.lock().unwrap().remove(&id);
+        if matches!(status, Status::Completed | Status::Failed) {
+            self.maybe_queue_finished(id).await;
+        }
+        let _ = self.kick().await;
+    }
+
+    async fn maybe_queue_finished(&self, id: i64) {
+        let Ok(d) = self.0.store.get(id).await else { return };
+        let Ok(rows) = self.0.store.list().await else { return };
+        let busy = rows
+            .iter()
+            .any(|r| r.queue_id == d.queue_id && matches!(r.status, Status::Queued | Status::Downloading));
+        if !busy {
+            if let Ok(qs) = self.0.store.queues().await {
+                if let Some(q) = qs.into_iter().find(|q| q.id == d.queue_id) {
+                    self.emit(Event::QueueFinished { queue_id: q.id, after_finish: q.after_finish });
+                }
+            }
+        }
+    }
+
+    async fn run_inner(&self, id: i64, cancel: Arc<AtomicBool>) -> Result<()> {
+        let d = self.0.store.get(id).await?;
+        let saved = self.0.store.headers(id).await?;
+        let ro = self.0.run_opts.lock().unwrap().get(&id).cloned().unwrap_or_default();
+        let s = self.settings();
+        let me = self.clone();
+        let opts = DownloadOptions {
+            connections: ro.connections.unwrap_or(s.connections),
+            backoff_base: self.0.backoff_base,
+            net: NetOptions {
+                headers: saved.extra,
+                referrer: d.referrer.clone(),
+                user_agent: saved.user_agent.or(s.user_agent),
+                cookies: saved.cookies,
+                basic_auth: ro.basic_auth, // saved site logins: password lookup lives in the app layer (OS keychain)
+                proxy: s.proxy,
+            },
+            global_limiter: Some(self.0.limiter.clone()),
+            speed_limit: ro.speed_limit,
+            hosts: Some(self.0.hosts.clone()),
+            checksum: ro.checksum,
+            cancel,
+            on_progress: Some(Arc::new(move |p: Progress| {
+                me.0.live.lock().unwrap().insert(id, (p.downloaded, p.total, p.speed_bps));
+                me.emit(Event::Progress { id, downloaded: p.downloaded, total: p.total, speed_bps: p.speed_bps });
+            })),
+            ..Default::default()
+        };
+        download(&d.url, Path::new(&d.save_path), opts).await?;
+        Ok(())
+    }
+}

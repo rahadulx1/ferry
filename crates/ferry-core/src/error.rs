@@ -16,6 +16,12 @@ pub enum Error {
     DiskFull { need: u64, available: u64 },
     #[error("invalid option: {0}")]
     Invalid(String),
+    #[error("database: {0}")]
+    Db(#[from] sqlx::Error),
+    #[error("settings: {0}")]
+    Settings(String),
+    #[error("no such download: {0}")]
+    NotFound(i64),
     #[error("download cancelled")]
     Cancelled,
     #[error("segment failed after {0} retries")]
