@@ -216,3 +216,71 @@ async fn refuses_when_disk_too_small() {
     assert!(matches!(r, Err(Error::DiskFull { .. })));
 }
 
+
+#[tokio::test]
+async fn short_206_replies_are_continued_not_zero_filled() {
+    let (url, srv) = start(1024 * 1024, true, 0).await;
+    srv.truncate.store(64 * 1024, Ordering::SeqCst); // CDN caps every ranged reply
+    let dir = tempdir();
+    download(&url, &dir.join("s.bin"), fast()).await.unwrap();
+    assert!(std::fs::read(dir.join("s.bin")).unwrap() == srv.body, "file has holes");
+}
+
+#[tokio::test]
+async fn server_that_ignores_range_falls_back_to_single_stream() {
+    let (url, srv) = start(300 * 1024, true, 0).await;
+    srv.ignore_range.store(true, Ordering::SeqCst); // HEAD says bytes, GET answers 200
+    let dir = tempdir();
+    let t0 = std::time::Instant::now();
+    download(&url, &dir.join("i.bin"), fast()).await.unwrap();
+    assert!(std::fs::read(dir.join("i.bin")).unwrap() == srv.body);
+    assert!(t0.elapsed() < Duration::from_secs(3), "should not sit in retry backoff");
+}
+
+#[tokio::test]
+async fn cancel_is_honoured_during_retry_backoff() {
+    let (url, srv) = start(256 * 1024, true, 0).await;
+    srv.fail_first.store(1000, Ordering::SeqCst);
+    let mut o = fast();
+    o.backoff_base = Duration::from_secs(30); // would sleep 30s between tries
+    let cancel = o.cancel.clone();
+    let dir = tempdir();
+    let t = tokio::spawn({
+        let (url, d) = (url.clone(), dir.join("b.bin"));
+        async move { download(&url, &d, o).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cancel.store(true, Ordering::SeqCst);
+    let r = tokio::time::timeout(Duration::from_secs(2), t).await.expect("pause must not wait out the backoff");
+    assert!(matches!(r.unwrap(), Err(Error::Cancelled)));
+}
+
+#[tokio::test]
+async fn corrupt_state_file_restarts_instead_of_panicking() {
+    let (url, srv) = start(200 * 1024, true, 0).await;
+    let dir = tempdir();
+    let dest = dir.join("k.bin");
+    std::fs::write(dir.join("k.bin.ferry"), vec![0u8; 10]).unwrap();
+    // overlapping / out-of-range segments, as a duplicated snapshot would leave
+    let st = format!(
+        r#"{{"url":"{url}","size":{n},"etag":"\"v1\"","last_modified":null,"segments":[{{"start":0,"pos":0,"end":{n}}},{{"start":0,"pos":0,"end":{n}}}]}}"#,
+        n = 200 * 1024
+    );
+    std::fs::write(dir.join("k.bin.ferry.json"), st).unwrap();
+    download(&url, &dest, fast()).await.unwrap();
+    assert!(std::fs::read(&dest).unwrap() == srv.body);
+}
+
+#[tokio::test]
+async fn host_backoff_takes_effect_even_when_all_slots_are_busy() {
+    let h = ferry_core::HostLimits::new(2);
+    let (a, b) = (h.acquire("x").await, h.acquire("x").await); // both slots in use
+    h.reduce("x");
+    drop(a);
+    drop(b);
+    // cap is now 1: only one of two acquires may succeed at once
+    let p1 = h.acquire("x").await;
+    let second = tokio::time::timeout(Duration::from_millis(100), h.acquire("x")).await;
+    assert!(second.is_err(), "second connection should wait: cap was reduced");
+    drop(p1);
+}

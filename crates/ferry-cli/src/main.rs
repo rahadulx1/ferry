@@ -106,7 +106,7 @@ async fn run(cli: Cli) -> Res<()> {
             std::fs::create_dir_all(&dir)?;
             let file = tracing_appender::rolling::daily(dir.join("logs"), "ferry.log");
             tracing_subscriber::fmt().with_writer(file).with_ansi(false).init();
-            let (_manager, mut server) = ferry_cli::daemon::start(&dir).await?;
+            let (_manager, mut server, _lock) = ferry_cli::daemon::start(&dir).await?;
             eprintln!("ferry service running ({})", dir.display());
             tokio::select! {
                 _ = server.stopped() => {}
@@ -127,6 +127,8 @@ async fn run(cli: Cli) -> Res<()> {
                         .ok_or_else(|| format!("bad header {h:?}, expected `Name: value`"))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            // the daemon runs elsewhere: send an absolute path, not one relative to its cwd
+            let save_dir = save_dir.map(|d| std::path::absolute(&d).map(|p| p.to_string_lossy().into_owned())).transpose()?;
             let mut c = connect(&dir).await?;
             for url in urls {
                 let r = c

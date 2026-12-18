@@ -118,7 +118,23 @@ fn ok(r: ferry_core::Result<()>) -> ferry_core::Result<Response> {
 }
 
 /// Open the data directory and start serving on its socket.
-pub async fn start(data_dir: &Path) -> Result<(Manager, ServerHandle), Box<dyn std::error::Error>> {
+/// Only one service per data directory: the returned lock file must be kept alive.
+/// This is checked before the manager starts, so a second instance never touches
+/// (or double-starts) the first one's downloads.
+fn lock_data_dir(data_dir: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(data_dir)?;
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(data_dir.join("ferry.lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(format!("another Ferry instance is already running ({})", data_dir.display()).into())
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+pub async fn start(data_dir: &Path) -> Result<(Manager, ServerHandle, std::fs::File), Box<dyn std::error::Error>> {
+    let lock = lock_data_dir(data_dir)?;
     let manager = Manager::open(data_dir).await?;
     #[cfg(unix)]
     {
@@ -126,5 +142,5 @@ pub async fn start(data_dir: &Path) -> Result<(Manager, ServerHandle), Box<dyn s
         std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))?;
     }
     let server = ferry_ipc::serve(&ferry_ipc::endpoint_path(data_dir), CoreHandler::new(manager.clone())).await?;
-    Ok((manager, server))
+    Ok((manager, server, lock))
 }

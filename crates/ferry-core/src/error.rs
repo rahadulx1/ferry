@@ -22,6 +22,14 @@ pub enum Error {
     Settings(String),
     #[error("no such download: {0}")]
     NotFound(i64),
+    #[error("server ended a ranged reply early")]
+    ShortRead,
+    #[error("server sent a different byte range than requested")]
+    BadRange,
+    #[error("server ignores range requests")]
+    RangeIgnored,
+    #[error("timed out: {0}")]
+    Timeout(&'static str),
     #[error("download cancelled")]
     Cancelled,
     #[error("segment failed after {0} retries")]

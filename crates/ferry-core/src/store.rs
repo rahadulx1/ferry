@@ -75,6 +75,14 @@ pub struct SavedHeaders {
     pub extra: Vec<(String, String)>,
 }
 
+/// Options chosen per download (`checksum` is `algo:hex`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunOpts {
+    pub connections: Option<u32>,
+    pub speed_limit: Option<u64>,
+    pub checksum: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
@@ -86,7 +94,8 @@ CREATE TABLE IF NOT EXISTS downloads (
   url TEXT NOT NULL, referrer TEXT, file_name TEXT NOT NULL, save_path TEXT NOT NULL,
   size INTEGER, downloaded INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT,
   category_id INTEGER, queue_id INTEGER NOT NULL, etag TEXT, last_modified TEXT,
-  created_at INTEGER NOT NULL, finished_at INTEGER
+  created_at INTEGER NOT NULL, finished_at INTEGER,
+  connections INTEGER, speed_limit INTEGER, checksum TEXT
 );
 CREATE TABLE IF NOT EXISTS categories (
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, extensions TEXT NOT NULL, folder TEXT NOT NULL
@@ -285,6 +294,40 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Is this path already claimed by any download (paused ones have nothing on disk yet)?
+    pub async fn path_taken(&self, save_path: &str) -> Result<bool> {
+        Ok(sqlx::query("SELECT 1 FROM downloads WHERE save_path = ?")
+            .bind(save_path)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some())
+    }
+
+    /// Per-download options that must survive a restart (never the password).
+    pub async fn set_run_opts(&self, id: i64, o: &RunOpts) -> Result<()> {
+        sqlx::query("UPDATE downloads SET connections=?, speed_limit=?, checksum=? WHERE id=?")
+            .bind(o.connections.map(|v| v as i64))
+            .bind(o.speed_limit.map(|v| v as i64))
+            .bind(&o.checksum)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn run_opts(&self, id: i64) -> Result<RunOpts> {
+        let r = sqlx::query("SELECT connections, speed_limit, checksum FROM downloads WHERE id=?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(r.map(|r| RunOpts {
+            connections: r.get::<Option<i64>, _>("connections").map(|v| v as u32),
+            speed_limit: r.get::<Option<i64>, _>("speed_limit").map(|v| v as u64),
+            checksum: r.get("checksum"),
+        })
+        .unwrap_or_default())
     }
 
     pub async fn set_url(&self, id: i64, url: &str) -> Result<()> {

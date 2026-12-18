@@ -192,3 +192,39 @@ fn categories_classify_by_extension() {
     assert!(classify(&c, "a.txt").is_none());
     assert!(classify(&c, "mp4").is_none());
 }
+
+#[tokio::test]
+async fn paused_downloads_with_the_same_name_get_distinct_paths() {
+    let (url, srv) = start(10 * 1024, true, 0).await;
+    let (url2, srv2) = start(12 * 1024, true, 0).await;
+    let dir = tempdir();
+    let m = mgr(&dir).await;
+    let a = m.add(AddRequest { file_name: Some("a.zip".into()), url: url.clone(), ..Default::default() }).await.unwrap();
+    let b = m.add(AddRequest { file_name: Some("a.zip".into()), url: url2.clone(), ..Default::default() }).await.unwrap();
+    let (ra, rb) = (m.store().get(a).await.unwrap(), m.store().get(b).await.unwrap());
+    assert_ne!(ra.save_path, rb.save_path);
+    m.resume(a).await.unwrap();
+    m.resume(b).await.unwrap();
+    wait_for(&m, a, Status::Completed).await;
+    wait_for(&m, b, Status::Completed).await;
+    assert!(std::fs::read(&ra.save_path).unwrap() == srv.body);
+    assert!(std::fs::read(&rb.save_path).unwrap() == srv2.body);
+}
+
+#[tokio::test]
+async fn checksum_and_limits_survive_a_restart() {
+    let (url, _s) = start(20 * 1024, true, 0).await;
+    let dir = tempdir();
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    Settings { download_dir: dir.join("dl"), ..Default::default() }.save(&data.join("settings.toml")).unwrap();
+    let id = {
+        let m = Manager::open(&data).await.unwrap();
+        m.add(AddRequest { url: url.clone(), checksum: Some("sha256:00".into()), connections: Some(2), ..Default::default() })
+            .await
+            .unwrap()
+    };
+    let m2 = Manager::open(&data).await.unwrap();
+    m2.resume(id).await.unwrap();
+    wait_for(&m2, id, Status::Failed).await; // the bad checksum is still enforced
+}

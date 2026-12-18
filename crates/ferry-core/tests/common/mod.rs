@@ -18,6 +18,8 @@ pub struct Srv {
     pub fail_first: AtomicUsize,    // GET requests to answer with 500 first
     pub forbid_after: AtomicUsize,  // answer 403 to GETs after this many (usize::MAX = never)
     pub gets: AtomicUsize,
+    pub truncate: AtomicUsize,      // >0: answer ranged GETs with at most this many bytes
+    pub ignore_range: std::sync::atomic::AtomicBool,
     pub inflight: AtomicUsize,
     pub max_inflight: AtomicUsize,
     pub fail_status: AtomicUsize,
@@ -58,8 +60,15 @@ pub async fn serve(State(s): State<Arc<Srv>>, headers: HeaderMap, method: axum::
         let (a, b) = v.strip_prefix("bytes=")?.split_once('-')?;
         Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
     });
-    let (start, end, status) = match (range, s.ranges) {
-        (Some((a, b)), true) => (a, b.min(total - 1) + 1, StatusCode::PARTIAL_CONTENT),
+    let trunc = s.truncate.load(Ordering::SeqCst);
+    let (start, end, status) = match (range, s.ranges && !s.ignore_range.load(Ordering::SeqCst)) {
+        (Some((a, b)), true) => {
+            let mut e = b.min(total - 1) + 1;
+            if trunc > 0 {
+                e = e.min(a + trunc);
+            }
+            (a, e, StatusCode::PARTIAL_CONTENT)
+        }
         _ => (0, total, StatusCode::OK),
     };
     let data = s.body[start..end].to_vec();
@@ -99,6 +108,8 @@ pub async fn start(size: usize, ranges: bool, delay: u64) -> (String, Arc<Srv>) 
         fail_first: AtomicUsize::new(0),
         forbid_after: AtomicUsize::new(usize::MAX),
         gets: AtomicUsize::new(0),
+        truncate: AtomicUsize::new(0),
+        ignore_range: std::sync::atomic::AtomicBool::new(false),
         inflight: AtomicUsize::new(0),
         max_inflight: AtomicUsize::new(0),
         fail_status: AtomicUsize::new(500),

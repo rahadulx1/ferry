@@ -184,3 +184,36 @@ async fn downloads_resume_after_daemon_restart() {
     let done = wait_status(&dir, 1, "completed").await;
     assert_eq!(std::fs::read(done["save_path"].as_str().unwrap()).unwrap(), body());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_daemon_refuses_to_start_and_leaves_the_first_alone() {
+    let (dir, dl) = (tmp("twice"), tmp("twice-dl"));
+    let _d = start_daemon(&dir, &dl).await;
+    let o = Command::new(env!("CARGO_BIN_EXE_ferry")).arg("--data-dir").arg(&dir).arg("daemon").output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("already running"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(ferry(&dir, &["status"]).status.success()); // first daemon still serving
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relative_dir_is_resolved_against_the_cli_working_directory() {
+    let url = http().await;
+    let (dir, dl, cwd) = (tmp("rel"), tmp("rel-dl"), tmp("rel-cwd"));
+    let _d = start_daemon(&dir, &dl).await;
+    let (d2, u2, c2) = (dir.clone(), url.clone(), cwd.clone());
+    let o = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ferry"))
+            .current_dir(&c2)
+            .arg("--data-dir")
+            .arg(&d2)
+            .args(["add", &u2, "--dir", "saved", "--name", "x.bin"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v = wait_status(&dir, 1, "completed").await;
+    let saved = v["save_path"].as_str().unwrap().to_owned();
+    assert!(saved.starts_with(cwd.canonicalize().unwrap().to_str().unwrap()), "{saved}");
+}

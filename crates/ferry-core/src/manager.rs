@@ -8,7 +8,7 @@ use crate::limiter::Limiter;
 use crate::net::NetOptions;
 use crate::probe::probe;
 use crate::settings::Settings;
-use crate::store::{DownloadRow, SavedHeaders, Status, Store};
+use crate::store::{DownloadRow, RunOpts, SavedHeaders, Status, Store};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -47,14 +47,6 @@ pub struct AddRequest {
     pub start: bool,
 }
 
-#[derive(Clone, Default)]
-struct RunOpts {
-    connections: Option<u32>,
-    speed_limit: Option<u64>,
-    checksum: Option<Checksum>,
-    basic_auth: Option<(String, String)>,
-}
-
 struct Inner {
     store: Store,
     settings: RwLock<Settings>,
@@ -62,7 +54,7 @@ struct Inner {
     limiter: Arc<Limiter>,
     running: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     live: Mutex<HashMap<i64, (u64, Option<u64>, u64)>>,
-    run_opts: Mutex<HashMap<i64, RunOpts>>,
+    add_lock: tokio::sync::Mutex<()>,
     sched: tokio::sync::Mutex<()>,
     events: broadcast::Sender<Event>,
     backoff_base: Duration,
@@ -77,19 +69,22 @@ fn sanitize(name: &str) -> String {
     if n.is_empty() { "download".into() } else { n }
 }
 
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let taken = |p: &Path| {
-        p.exists() || p.with_file_name(format!("{}.ferry", p.file_name().unwrap().to_string_lossy())).exists()
-    };
-    let first = dir.join(name);
-    if !taken(&first) {
-        return first;
-    }
+/// First free `name`, `name (1)`, ... in `dir`: free on disk *and* not claimed by another
+/// download (a paused or queued one has no file yet but still owns its path).
+async fn unique_path(store: &Store, dir: &Path, name: &str) -> Result<PathBuf> {
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) => (s.to_owned(), format!(".{e}")),
         None => (name.to_owned(), String::new()),
     };
-    (1..).map(|i| dir.join(format!("{stem} ({i}){ext}"))).find(|p| !taken(p)).unwrap()
+    for i in 0u32.. {
+        let file = if i == 0 { name.to_owned() } else { format!("{stem} ({i}){ext}") };
+        let p = dir.join(&file);
+        let on_disk = p.exists() || dir.join(format!("{file}.ferry")).exists();
+        if !on_disk && !store.path_taken(&p.to_string_lossy()).await? {
+            return Ok(p);
+        }
+    }
+    unreachable!()
 }
 
 impl Manager {
@@ -117,7 +112,7 @@ impl Manager {
             settings: RwLock::new(settings),
             running: Default::default(),
             live: Default::default(),
-            run_opts: Default::default(),
+            add_lock: tokio::sync::Mutex::new(()),
             sched: tokio::sync::Mutex::new(()),
             events: tx,
             backoff_base: Duration::from_secs(1),
@@ -154,9 +149,13 @@ impl Manager {
             basic_auth: req.basic_auth.clone(),
             proxy: settings.proxy.clone(),
         };
-        let checksum = req.checksum.as_deref().map(Checksum::parse).transpose()?;
+        if let Some(c) = &req.checksum {
+            Checksum::parse(c)?; // reject a malformed checksum now, not after the download
+        }
         let client = net.build_client()?;
-        let info = probe(&client, &req.url, &net).await?;
+        let info = tokio::time::timeout(Duration::from_secs(60), probe(&client, &req.url, &net))
+            .await
+            .map_err(|_| Error::Timeout("probing the address"))??;
         let file_name = sanitize(&req.file_name.clone().unwrap_or(info.file_name.clone()));
         let cats = self.0.store.categories().await?;
         let cat = classify(&cats, &file_name);
@@ -166,7 +165,8 @@ impl Manager {
             .or_else(|| cat.map(|c| PathBuf::from(&c.folder)))
             .unwrap_or(settings.download_dir.clone());
         std::fs::create_dir_all(&dir)?;
-        let path = unique_path(&dir, &file_name);
+        let _serialize = self.0.add_lock.lock().await; // name choice and row insert must be atomic
+        let path = unique_path(&self.0.store, &dir, &file_name).await?;
         let final_name = path.file_name().unwrap().to_string_lossy().into_owned();
         let queue_id = req.queue_id.unwrap_or(1);
         let id = self
@@ -188,10 +188,11 @@ impl Manager {
             .store
             .set_headers(id, &SavedHeaders { cookies: req.cookies, user_agent: net.user_agent, extra: req.headers })
             .await?;
-        self.0.run_opts.lock().unwrap().insert(
-            id,
-            RunOpts { connections: req.connections, speed_limit: req.speed_limit, checksum, basic_auth: req.basic_auth },
-        );
+        self.0
+            .store
+            .set_run_opts(id, &RunOpts { connections: req.connections, speed_limit: req.speed_limit, checksum: req.checksum })
+            .await?;
+        drop(_serialize);
         self.emit(Event::Added { id });
         if req.start {
             self.resume(id).await?;
@@ -243,11 +244,17 @@ impl Manager {
         let flag = self.0.running.lock().unwrap().get(&id).cloned();
         if let Some(f) = flag {
             f.store(true, Ordering::SeqCst);
-            for _ in 0..250 {
+            // cancel is honoured promptly now; refuse to delete files out from under a live task
+            let mut gone = false;
+            for _ in 0..500 {
                 if !self.0.running.lock().unwrap().contains_key(&id) {
+                    gone = true;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if !gone {
+                return Err(Error::Timeout("stopping the download"));
             }
         }
         let p = PathBuf::from(&d.save_path);
@@ -258,7 +265,6 @@ impl Manager {
             let _ = std::fs::remove_file(p);
         }
         self.0.store.delete(id).await?;
-        self.0.run_opts.lock().unwrap().remove(&id);
         self.emit(Event::Removed { id });
         Ok(())
     }
@@ -354,7 +360,8 @@ impl Manager {
     async fn run_inner(&self, id: i64, cancel: Arc<AtomicBool>) -> Result<()> {
         let d = self.0.store.get(id).await?;
         let saved = self.0.store.headers(id).await?;
-        let ro = self.0.run_opts.lock().unwrap().get(&id).cloned().unwrap_or_default();
+        let ro = self.0.store.run_opts(id).await?;
+        let checksum = ro.checksum.as_deref().map(Checksum::parse).transpose()?;
         let s = self.settings();
         let me = self.clone();
         let opts = DownloadOptions {
@@ -365,13 +372,13 @@ impl Manager {
                 referrer: d.referrer.clone(),
                 user_agent: saved.user_agent.or(s.user_agent),
                 cookies: saved.cookies,
-                basic_auth: ro.basic_auth, // saved site logins: password lookup lives in the app layer (OS keychain)
+                basic_auth: None, // site logins: the password lookup lives in the app layer (OS keychain)
                 proxy: s.proxy,
             },
             global_limiter: Some(self.0.limiter.clone()),
             speed_limit: ro.speed_limit,
             hosts: Some(self.0.hosts.clone()),
-            checksum: ro.checksum,
+            checksum,
             cancel,
             on_progress: Some(Arc::new(move |p: Progress| {
                 me.0.live.lock().unwrap().insert(id, (p.downloaded, p.total, p.speed_bps));

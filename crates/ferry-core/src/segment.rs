@@ -52,6 +52,15 @@ pub fn plan(size: u64, n: u32) -> Vec<SegmentState> {
     out
 }
 
+/// A persisted segment list is trustworthy only if every segment lies inside the
+/// file and none overlap; anything else (corruption, duplicates) means start over.
+pub fn valid(segs: &[SegmentState], size: u64) -> bool {
+    let mut v = segs.to_vec();
+    v.sort_by_key(|s| s.start);
+    v.iter().all(|s| s.start <= s.pos && s.pos <= s.end && s.end <= size)
+        && v.windows(2).all(|w| w[0].end <= w[1].start)
+}
+
 /// Dynamic segmentation: halve the segment with the most bytes left and return the
 /// back half as a new segment. Returns `None` if nothing is worth splitting.
 pub fn steal(active: &[Arc<Segment>], min_split: u64) -> Option<SegmentState> {
@@ -97,6 +106,15 @@ mod tests {
         assert_eq!(new, SegmentState { start: 150, pos: 150, end: 200 });
         assert_eq!(b.end.load(Ordering::SeqCst), 150);
         assert_eq!(a.end.load(Ordering::SeqCst), 100);
+    }
+
+    #[test]
+    fn valid_rejects_overlap_and_out_of_range() {
+        let s = |a, p, b| SegmentState { start: a, pos: p, end: b };
+        assert!(valid(&[s(0, 5, 10), s(10, 10, 20)], 20));
+        assert!(!valid(&[s(0, 0, 10), s(5, 5, 20)], 20));
+        assert!(!valid(&[s(0, 0, 21)], 20));
+        assert!(!valid(&[s(0, 11, 10)], 20));
     }
 
     #[test]

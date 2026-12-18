@@ -33,7 +33,9 @@ impl NetOptions {
     }
 
     pub fn build_client(&self) -> Result<Client> {
-        let mut b = Client::builder();
+        let mut b = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .read_timeout(std::time::Duration::from_secs(60)); // stalled servers fail and get retried
         if let Some(ua) = &self.user_agent {
             b = b.user_agent(ua);
         }

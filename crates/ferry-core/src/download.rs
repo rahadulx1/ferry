@@ -131,10 +131,20 @@ impl Shared {
     }
 
     fn snapshot(&self) -> Vec<SegmentState> {
+        // same lock order as `next_segment` (active, then pending) so a segment moving
+        // from pending to active is never seen twice
+        let active = self.active.lock().unwrap();
         let mut v: Vec<_> = self.pending.lock().unwrap().clone();
-        v.extend(self.active.lock().unwrap().iter().map(|s| s.snapshot()));
+        v.extend(active.iter().map(|s| s.snapshot()));
         v.retain(|s| s.pos < s.end);
         v
+    }
+
+    /// Resolves when pause is requested; lets sleeps and waits be abandoned promptly.
+    async fn cancelled(&self) {
+        while !self.opts.cancel.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     async fn run_segment(&self, seg: &Arc<Segment>) -> Result<()> {
@@ -145,22 +155,34 @@ impl Shared {
             if pos >= end {
                 return Ok(());
             }
-            match self.stream_range(seg, pos, end).await {
+            let attempted = tokio::select! {
+                r = self.stream_range(seg, pos, end) => r,
+                _ = self.cancelled() => Err(Error::Cancelled),
+            };
+            match attempted {
                 Ok(()) => return Ok(()),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
-                Err(e @ (Error::Status(403) | Error::Status(410))) => return Err(e),
+                Err(e @ (Error::Status(403) | Error::Status(410) | Error::RangeIgnored)) => return Err(e),
                 Err(e) => {
                     if seg.pos.load(Ordering::SeqCst) > pos {
                         attempt = 0; // made progress: reset the retry budget
+                        if matches!(e, Error::ShortRead) {
+                            continue; // capped reply: just ask for the rest, no backoff
+                        }
                     }
                     if attempt >= self.opts.max_retries {
                         return Err(match e {
-                            Error::Status(_) | Error::Http(_) => Error::RetriesExhausted(attempt),
+                            Error::Status(_) | Error::Http(_) | Error::ShortRead | Error::BadRange => {
+                                Error::RetriesExhausted(attempt)
+                            }
                             other => other,
                         });
                     }
                     let delay = self.opts.backoff_base * 2u32.saturating_pow(attempt.min(10));
-                    tokio::time::sleep(delay.min(Duration::from_secs(60))).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay.min(Duration::from_secs(60))) => {}
+                        _ = self.cancelled() => return Err(Error::Cancelled),
+                    }
                     attempt += 1;
                 }
             }
@@ -178,6 +200,9 @@ impl Shared {
             .apply(self.client.get(&self.url).header(header::RANGE, format!("bytes={}-{}", pos, end - 1)))
             .send()
             .await?;
+        if resp.status().as_u16() == 200 {
+            return Err(Error::RangeIgnored);
+        }
         if resp.status().as_u16() != 206 {
             let code = resp.status().as_u16();
             if matches!(code, 429 | 503) {
@@ -186,6 +211,17 @@ impl Shared {
                 }
             }
             return Err(Error::Status(code));
+        }
+        // the reply must start where we asked, or the bytes would land at the wrong offset
+        let first = resp
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("bytes "))
+            .and_then(|v| v.split('-').next())
+            .and_then(|v| v.parse::<u64>().ok());
+        if first.is_some_and(|f| f != pos) {
+            return Err(Error::BadRange);
         }
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
@@ -208,6 +244,10 @@ impl Shared {
             write_at(&self.file, &chunk[..n], p)?;
             seg.pos.store(p + n as u64, Ordering::SeqCst);
             self.done_bytes.fetch_add(n as u64, Ordering::SeqCst);
+        }
+        // the body ended: did we get everything we asked for (or everything left after a steal)?
+        if seg.pos.load(Ordering::SeqCst) < seg.end.load(Ordering::SeqCst) {
+            return Err(Error::ShortRead);
         }
         Ok(())
     }
@@ -272,7 +312,13 @@ async fn ranged(
             if s.size != size || s.etag != info.etag || s.last_modified != info.last_modified {
                 return Err(Error::Changed);
             }
-            s.segments
+            if crate::segment::valid(&s.segments, size) {
+                s.segments
+            } else {
+                tracing::warn!("segment state is inconsistent; restarting download");
+                let _ = std::fs::remove_file(part);
+                plan(size, opts.connections)
+            }
         }
         None => plan(size, opts.connections),
     };
@@ -282,19 +328,22 @@ async fn ranged(
     let file = OpenOptions::new().create(true).truncate(false).write(true).open(part)?;
     file.set_len(size)?;
 
-    let remaining: u64 = segments.iter().map(|s| s.end - s.pos).sum();
+    let remaining: u64 = segments.iter().map(|s| s.end.saturating_sub(s.pos)).sum();
+    let fallback_client = client.clone();
     let shared = Arc::new(Shared {
         file,
         url: url.to_owned(),
         client,
         pending: Mutex::new(segments.into_iter().filter(|s| s.pos < s.end).collect()),
         active: Mutex::new(vec![]),
-        done_bytes: AtomicU64::new(size - remaining),
+        done_bytes: AtomicU64::new(size.saturating_sub(remaining)),
         host: host_of(url),
         local_limiter: opts.speed_limit.filter(|r| *r > 0).map(Limiter::new),
         opts: opts.clone(),
     });
     let persist = |sh: &Shared| {
+        // data must be on disk before the state claiming it is
+        sh.file.sync_data()?;
         save_state(
             state_path,
             &SavedState {
@@ -345,9 +394,20 @@ async fn ranged(
     // After an error the failed workers' segments are still in `active`, so the
     // snapshot is resumable. Other workers are dropped with the join future.
     drop(workers);
+    if let Err(Error::RangeIgnored) = result {
+        // HEAD promised ranges but GET ignored them: start over as one plain stream
+        drop(shared);
+        let _ = std::fs::remove_file(part);
+        let _ = std::fs::remove_file(state_path);
+        return single(url, dest, part, fallback_client, &opts).await;
+    }
     if let Err(e) = result {
         persist(&shared)?;
         return Err(e);
+    }
+    if !shared.snapshot().is_empty() {
+        persist(&shared)?;
+        return Err(Error::ShortRead); // never report success with bytes missing
     }
     shared.file.sync_all()?;
     finish_file(part, dest, &opts)?;
