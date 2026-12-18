@@ -30,6 +30,8 @@ pub enum Error {
     RangeIgnored,
     #[error("timed out: {0}")]
     Timeout(&'static str),
+    #[error("{0}")]
+    External(String),
     #[error("download cancelled")]
     Cancelled,
     #[error("segment failed after {0} retries")]

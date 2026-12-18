@@ -3,6 +3,7 @@
 use crate::category::classify;
 use crate::checksum::Checksum;
 use crate::download::{download, DownloadOptions, Progress};
+use crate::external::{AddExternal, ExternalJob, ExternalProgress, ExternalRunner};
 use crate::hosts::HostLimits;
 use crate::limiter::Limiter;
 use crate::net::NetOptions;
@@ -63,6 +64,7 @@ struct Inner {
     running: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     live: Mutex<HashMap<i64, (u64, Option<u64>, u64)>>,
     add_lock: tokio::sync::Mutex<()>,
+    runners: RwLock<HashMap<String, Arc<dyn ExternalRunner>>>,
     clock: RwLock<Arc<dyn Clock>>,
     actions: RwLock<Arc<dyn PostActions>>,
     /// Downloads the scheduler stopped at a queue's stop time: they go back to `Queued`, not `Paused`.
@@ -125,6 +127,7 @@ impl Manager {
             running: Default::default(),
             live: Default::default(),
             add_lock: tokio::sync::Mutex::new(()),
+            runners: Default::default(),
             clock: RwLock::new(Arc::new(SystemClock)),
             actions: RwLock::new(Arc::new(NoActions)),
             sched_stopped: Default::default(),
@@ -265,6 +268,55 @@ impl Manager {
             self.resume(id).await?;
         }
         Ok(id)
+    }
+
+    /// Register the runner for an external download kind (e.g. `youtube`).
+    pub fn register_runner(&self, kind: &str, r: Arc<dyn ExternalRunner>) {
+        self.0.runners.write().unwrap().insert(kind.to_owned(), r);
+    }
+
+    /// Add a download that an external runner performs (no probe, no segments).
+    pub async fn add_external(&self, req: AddExternal) -> Result<i64> {
+        let settings = self.settings();
+        let file_name = sanitize(&req.file_name);
+        let cats = self.0.store.categories().await?;
+        let cat = classify(&cats, &file_name);
+        let dir = req.dir.clone().or_else(|| cat.map(|c| PathBuf::from(&c.folder))).unwrap_or(settings.download_dir.clone());
+        std::fs::create_dir_all(&dir)?;
+        let _serialize = self.0.add_lock.lock().await;
+        let path = unique_path(&self.0.store, &dir, &file_name).await?;
+        let final_name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let id = self
+            .0
+            .store
+            .add_download(&req.url, None, &final_name, &path.to_string_lossy(), None, cat.map(|c| c.id), req.queue_id.unwrap_or(1), None, None)
+            .await?;
+        self.0.store.set_kind(id, &req.kind, req.opts.as_deref()).await?;
+        drop(_serialize);
+        self.emit(Event::Added { id });
+        if req.start {
+            self.resume(id).await?;
+        }
+        Ok(id)
+    }
+
+    async fn run_external(&self, id: i64, kind: &str, opts: Option<String>, cancel: Arc<AtomicBool>) -> Result<()> {
+        let runner = self.0.runners.read().unwrap().get(kind).cloned();
+        let runner = runner.ok_or_else(|| Error::External(format!("no downloader registered for {kind:?} downloads")))?;
+        let d = self.0.store.get(id).await?;
+        let dir = Path::new(&d.save_path).parent().map(Path::to_path_buf).unwrap_or_default();
+        let me = self.clone();
+        let progress = Arc::new(move |p: ExternalProgress| {
+            me.0.live.lock().unwrap().insert(id, (p.downloaded, p.total, p.speed_bps));
+            me.emit(Event::Progress { id, downloaded: p.downloaded, total: p.total, speed_bps: p.speed_bps });
+        });
+        let file = runner.run(ExternalJob { id, url: d.url.clone(), dir, opts, cancel, progress }).await?;
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(d.file_name);
+        self.0.store.set_file(id, &name, &file.to_string_lossy()).await?;
+        let size = std::fs::metadata(&file).map(|m| m.len()).ok();
+        self.0.store.set_progress(id, size.unwrap_or(0), size).await?;
+        self.0.live.lock().unwrap().remove(&id);
+        Ok(())
     }
 
     /// Add each URL using `template` for everything except the URL and file name.
@@ -465,6 +517,10 @@ impl Manager {
     }
 
     async fn run_inner(&self, id: i64, cancel: Arc<AtomicBool>) -> Result<()> {
+        let (kind, kind_opts) = self.0.store.kind(id).await?;
+        if kind != "http" {
+            return self.run_external(id, &kind, kind_opts, cancel).await;
+        }
         let d = self.0.store.get(id).await?;
         let saved = self.0.store.headers(id).await?;
         let ro = self.0.store.run_opts(id).await?;

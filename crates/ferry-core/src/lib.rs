@@ -4,6 +4,7 @@ pub mod category;
 pub mod checksum;
 pub mod download;
 pub mod error;
+pub mod external;
 pub mod hosts;
 pub mod limiter;
 pub mod manager;
