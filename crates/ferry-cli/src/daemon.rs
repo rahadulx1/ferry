@@ -172,8 +172,8 @@ impl IntoYt for serde_json::Error {
 fn to_yt_request(p: YtParams) -> Result<ferry_yt::YtRequest, ferry_yt::Error> {
     use ferry_yt::args::{Choice, Options, SubMode, Subtitles};
     let choice = if p.format.is_empty() { Choice::default() } else { Choice::parse(&p.format)? };
-    let subtitles = (!p.subtitle_langs.is_empty())
-        .then(|| Subtitles { langs: p.subtitle_langs, mode: if p.subtitles_srt { SubMode::Srt } else { SubMode::Embed } });
+    let mode = if p.subtitles_srt { SubMode::Srt } else { SubMode::Embed };
+    let subtitles = (!p.subtitle_langs.is_empty()).then_some(Subtitles { langs: p.subtitle_langs, mode });
     Ok(ferry_yt::YtRequest {
         url: p.url,
         options: Options { choice, subtitles, cookies_from_browser: p.cookies_from_browser, ..Default::default() },

@@ -326,3 +326,39 @@ async fn grab_previews_and_adds() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     wait_status(&dir, 1, "completed").await;
 }
+
+#[test]
+fn completions_are_generated_without_a_daemon() {
+    let dir = tmp("compl");
+    let o = ferry(&dir, &["completions", "bash"]);
+    assert!(o.status.success());
+    let s = text(&o);
+    assert!(s.contains("ferry") && s.contains("import") && s.contains("grab"), "{}", &s[..s.len().min(200)]);
+    assert!(!ferry(&dir, &["completions", "klingon"]).status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_can_filter_by_status() {
+    let url = http().await;
+    let (dir, dl) = (tmp("filter"), tmp("filter-dl"));
+    let _d = start_daemon(&dir, &dl).await;
+    ferry_async(&dir, &["add", &url, "--name", "a.bin", "--later"]).await;
+    ferry_async(&dir, &["add", &url, "--name", "b.bin"]).await;
+    wait_status(&dir, 2, "completed").await;
+    let json = |args: Vec<&str>| {
+        let dir = dir.clone();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        async move {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let o = ferry_async(&dir, &refs).await;
+            (o.status.success(), serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        }
+    };
+    let (ok, v) = json(vec!["list", "--json", "--status", "paused"]).await;
+    assert!(ok);
+    assert_eq!(v.unwrap().as_array().unwrap().len(), 1);
+    let (_, v) = json(vec!["list", "--json", "--status", "completed"]).await;
+    assert_eq!(v.unwrap()[0]["file_name"], "b.bin");
+    let (ok, _) = json(vec!["list", "--status", "sleeping"]).await;
+    assert!(!ok);
+}

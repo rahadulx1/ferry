@@ -101,6 +101,25 @@ async fn unique_path(store: &Store, dir: &Path, name: &str) -> Result<PathBuf> {
     unreachable!()
 }
 
+/// `<url>.sha256` next to the file, if the server has one we can read.
+/// Best effort: any failure just means "no checksum".
+async fn sibling_checksum(client: &reqwest::Client, net: &NetOptions, url: &str, file_name: &str) -> Option<String> {
+    let mut u = url::Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+    u.set_path(&format!("{}.sha256", u.path()));
+    u.set_query(None);
+    u.set_fragment(None);
+    let resp = tokio::time::timeout(Duration::from_secs(5), net.send(client.get(u))).await.ok()?.ok()?;
+    if !resp.status().is_success() || resp.content_length().is_some_and(|n| n > 64 * 1024) {
+        return None;
+    }
+    let bytes = tokio::time::timeout(Duration::from_secs(5), resp.bytes()).await.ok()?.ok()?;
+    if bytes.len() > 64 * 1024 {
+        return None;
+    }
+    let c = Checksum::from_sidecar_text(&String::from_utf8_lossy(&bytes), file_name)?;
+    Some(format!("sha256:{}", c.hex))
+}
+
 impl Manager {
     /// Open (or create) the app-data directory: `ferry.db` and `settings.toml`.
     /// Downloads interrupted by a crash or reboot are re-queued and resumed.
@@ -228,6 +247,10 @@ impl Manager {
             .await
             .map_err(|_| Error::Timeout("probing the address"))??;
         let file_name = sanitize(&req.file_name.clone().unwrap_or(info.file_name.clone()));
+        let mut req = req;
+        if req.checksum.is_none() && settings.auto_checksum {
+            req.checksum = sibling_checksum(&client, &net, &req.url, &info.file_name).await;
+        }
         let cats = self.0.store.categories().await?;
         let cat = classify(&cats, &file_name);
         let dir = req

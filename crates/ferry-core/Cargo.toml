@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# System clipboard access for the clipboard monitor (needs a display on Linux)
+clipboard = ["dep:arboard"]
+
 [dependencies]
+arboard = { version = "3", optional = true, default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "net", "io-util"] }
 suppaftp = { version = "13", features = ["tokio"] }
 url = "2"

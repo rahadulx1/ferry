@@ -17,6 +17,8 @@ pub struct Settings {
     pub max_parallel: u32,
     pub proxy: Option<String>,
     pub user_agent: Option<String>,
+    /// On add, look for `<url>.sha256` next to the file and verify against it.
+    pub auto_checksum: bool,
 }
 
 impl Default for Settings {
@@ -33,6 +35,7 @@ impl Default for Settings {
             max_parallel: 4,
             proxy: None,
             user_agent: None,
+            auto_checksum: true,
         }
     }
 }

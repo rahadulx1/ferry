@@ -1,6 +1,7 @@
 //! ferry-core: the Ferry download engine (probe, segment, rebalance, resume).
 pub mod batch;
 pub mod category;
+pub mod clipboard;
 pub mod checksum;
 pub mod digest;
 pub mod download;

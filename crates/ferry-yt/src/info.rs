@@ -171,9 +171,8 @@ pub fn parse(json: &str) -> Result<VideoInfo> {
         g.merge |= !present(x, "acodec");
         g.biggest = g.biggest.max(size(x));
     }
-    groups.sort_by(|a, b| b.0.cmp(&a.0));
-    // a plain-30 row is only worth listing separately from a 60 row; keep both, 60 first
-    groups.sort_by(|a, b| (b.0 .0, b.0 .2, b.0 .1).cmp(&(a.0 .0, a.0 .2, a.0 .1)));
+    // tallest first; at equal height HDR before SDR, then 60 fps before 30
+    groups.sort_by_key(|(k, _)| std::cmp::Reverse((k.0, k.2, k.1)));
     let video = groups
         .into_iter()
         .map(|((height, fps, hdr), g)| {

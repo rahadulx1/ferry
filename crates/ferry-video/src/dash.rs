@@ -174,7 +174,7 @@ pub fn parse(base: &Url, text: &str) -> Result<Manifest> {
                     let init = sl.Initialization.as_ref().and_then(|i| i.sourceURL.as_deref()).map(join).transpose()?;
                     let media = sl.segment_urls.iter().filter_map(|u| u.media.as_deref()).map(join).collect::<Result<Vec<_>>>()?;
                     SegmentSource::Segments { init, media }
-                } else if r.SegmentBase.is_some() || r.BaseURL.first().is_some() {
+                } else if r.SegmentBase.is_some() || !r.BaseURL.is_empty() {
                     SegmentSource::Single(rbase.clone())
                 } else {
                     SegmentSource::Unsupported("representation has no BaseURL or segment info".into())

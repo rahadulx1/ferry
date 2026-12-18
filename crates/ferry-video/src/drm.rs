@@ -64,7 +64,7 @@ pub fn check_hls(text: &str) -> crate::Result<()> {
             }
         }
         match method {
-            "NONE" | "AES-128" if format.map_or(true, |f| f.eq_ignore_ascii_case("identity")) => {}
+            "NONE" | "AES-128" if format.is_none_or(|f| f.eq_ignore_ascii_case("identity")) => {}
             "NONE" | "AES-128" => return Err(crate::Error::Drm(format!("unknown key format {:?}", format.unwrap()))),
             m => return Err(crate::Error::Drm(format!("EXT-X-KEY METHOD={m}"))),
         }

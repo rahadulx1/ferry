@@ -61,11 +61,8 @@ impl FfmpegMuxer {
     /// `ffmpeg` from PATH, if there is one.
     pub fn locate() -> Option<Self> {
         let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-        std::env::var_os("PATH")?
-            .to_str()
-            .map(|p| std::env::split_paths(p).map(|d| d.join(name)).find(|c| c.is_file()))
-            .flatten()
-            .map(Self::new)
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).map(|d| d.join(name)).find(|c| c.is_file()).map(Self::new)
     }
 }
 

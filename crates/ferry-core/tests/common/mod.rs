@@ -98,6 +98,25 @@ pub async fn serve(State(s): State<Arc<Srv>>, headers: HeaderMap, method: axum::
     r.body(Body::from_stream(stream)).unwrap()
 }
 
+pub fn new_srv() -> Srv {
+    Srv {
+        body: vec![],
+        etag: std::sync::Mutex::new("\"v1\"".into()),
+        ranges: true,
+        chunk_delay_ms: 0,
+        slow_head_ms: std::sync::atomic::AtomicU64::new(0),
+        fail_first: AtomicUsize::new(0),
+        forbid_after: AtomicUsize::new(usize::MAX),
+        gets: AtomicUsize::new(0),
+        truncate: AtomicUsize::new(0),
+        ignore_range: std::sync::atomic::AtomicBool::new(false),
+        inflight: AtomicUsize::new(0),
+        max_inflight: AtomicUsize::new(0),
+        fail_status: AtomicUsize::new(500),
+        seen: Default::default(),
+    }
+}
+
 pub async fn start(size: usize, ranges: bool, delay: u64) -> (String, Arc<Srv>) {
     let srv = Arc::new(Srv {
         body: body_bytes(size),

@@ -102,7 +102,12 @@ enum Cmd {
     List {
         #[arg(long)]
         json: bool,
+        /// Only downloads with this status: queued, downloading, paused, completed or failed
+        #[arg(long)]
+        status: Option<String>,
     },
+    /// Print a shell completion script (bash, zsh, fish, powershell, elvish)
+    Completions { shell: String },
     /// Pause a download (or all with --all)
     Pause {
         id: Option<i64>,
@@ -327,9 +332,21 @@ async fn run(cli: Cli) -> Res<()> {
                 println!("{text}");
             }
         }
-        Cmd::List { json } => {
+        Cmd::Completions { shell } => {
+            let shell: clap_complete::Shell = shell.parse().map_err(|_| format!("unknown shell {shell:?}"))?;
+            clap_complete::generate(shell, &mut <Cli as clap::CommandFactory>::command(), "ferry", &mut std::io::stdout());
+        }
+        Cmd::List { json, status } => {
+            if let Some(s) = &status {
+                if !["queued", "downloading", "paused", "completed", "failed"].contains(&s.as_str()) {
+                    return Err(format!("unknown status {s:?}").into());
+                }
+            }
             let mut c = connect(&dir).await?;
-            if let Response::Downloads { downloads } = c.request(&Request::List).await? {
+            if let Response::Downloads { mut downloads } = c.request(&Request::List).await? {
+                if let Some(s) = &status {
+                    downloads.retain(|d| &d.status == s);
+                }
                 if json {
                     println!("{}", serde_json::to_string_pretty(&downloads)?);
                 } else {

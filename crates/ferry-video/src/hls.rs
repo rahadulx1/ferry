@@ -47,6 +47,7 @@ impl MediaPlaylist {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Playlist {
     Master(Vec<Variant>),
     Media(MediaPlaylist),
