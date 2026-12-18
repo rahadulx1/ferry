@@ -215,9 +215,9 @@ async fn relative_dir_is_resolved_against_the_cli_working_directory() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v = wait_status(&dir, 1, "completed").await;
     let saved = v["save_path"].as_str().unwrap().to_owned();
-    let canon = cwd.canonicalize().unwrap();
-    let want = canon.to_str().unwrap().trim_start_matches(r"\\?\"); // Windows verbatim prefix
-    assert!(saved.starts_with(want), "{saved} vs {want}");
+    // Compare the tail: Windows temp dirs can appear as 8.3 short names (RUNNER~1) or \\?\ paths.
+    let tail = std::path::Path::new(cwd.file_name().unwrap()).join("saved").join("x.bin");
+    assert!(std::path::Path::new(&saved).ends_with(&tail), "{saved} vs {}", tail.display());
 }
 
 #[tokio::test(flavor = "multi_thread")]
