@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import type { SortState, TreeNode } from "../lib/filter";
+import { DEFAULT_SORT } from "../api/types";
+import { firstDir, type SortState, type TreeNode } from "../lib/filter";
 
 export type DialogState =
   | null
@@ -14,13 +15,15 @@ export type DialogState =
 interface UiState {
   node: TreeNode;
   search: string;
-  sort: SortState | null;
+  sort: SortState;
   selection: number[];
   anchor: number | null;
   dialog: DialogState;
   setNode(n: TreeNode): void;
   setSearch(s: string): void;
+  /** Same column flips the direction; a new column starts in its natural direction. */
   toggleSort(key: SortState["key"]): void;
+  setSort(s: SortState): void;
   select(ids: number[], anchor?: number | null): void;
   /** Click semantics: plain = single, ctrl/meta = toggle, shift = range over `visible`. */
   clickRow(id: number, visible: number[], mods: { shift: boolean; toggle: boolean }): void;
@@ -32,7 +35,7 @@ interface UiState {
 export const useUi = create<UiState>((set, get) => ({
   node: { kind: "all" },
   search: "",
-  sort: { key: "lastTry", dir: "desc" },
+  sort: DEFAULT_SORT,
   selection: [],
   anchor: null,
   dialog: null,
@@ -40,8 +43,9 @@ export const useUi = create<UiState>((set, get) => ({
   setSearch: (search) => set({ search }),
   toggleSort: (key) =>
     set((s) => ({
-      sort: s.sort?.key === key ? (s.sort.dir === "asc" ? { key, dir: "desc" } : null) : { key, dir: "asc" },
+      sort: s.sort.key === key ? { key, dir: s.sort.dir === "asc" ? "desc" : "asc" } : { key, dir: firstDir(key) },
     })),
+  setSort: (sort) => set({ sort }),
   select: (selection, anchor = null) => set({ selection, anchor }),
   clickRow(id, visible, { shift, toggle }) {
     const { selection, anchor } = get();

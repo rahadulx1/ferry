@@ -1,7 +1,8 @@
 import { create } from "zustand";
 import { getApi } from "../api";
 import type { Category, CoreEvent, Download, Prefs, Queue, CoreSettings } from "../api/types";
-import { DEFAULT_PREFS } from "../api/types";
+import { ALL_COLUMNS, DEFAULT_COLUMNS, DEFAULT_PREFS, DEFAULT_SORT, type ColumnId } from "../api/types";
+import { useUi } from "./ui";
 import { applyEvent, applyProgress, toMap, type DownloadMap } from "./reducer";
 import { createProgressBuffer, type ProgressBuffer } from "./throttle";
 
@@ -48,9 +49,11 @@ export const useDownloads = create<DownloadsState>((set, get) => {
 
     async load() {
       const api = getApi();
-      const [list, categories, queues, settings, prefs] = await Promise.all([
+      const [list, categories, queues, settings, raw] = await Promise.all([
         api.listDownloads(), api.listCategories(), api.listQueues(), api.getSettings(), api.getPrefs(),
       ]);
+      const prefs = normalizePrefs(raw);
+      useUi.getState().setSort(prefs.sort);
       const descriptions = prefs.descriptions;
       const withDesc = list.map((d) => ({ ...d, description: descriptions[String(d.id)] ?? d.description }));
       set({ items: toMap(withDesc), categories, queues, settings, prefs, loaded: true, limiterOn: settings.speedLimit > 0 });
@@ -102,3 +105,15 @@ export const useDownloads = create<DownloadsState>((set, get) => {
 });
 
 export const selectList = (s: { items: DownloadMap }): Download[] => Object.values(s.items);
+
+const isColumn = (c: unknown): c is ColumnId => typeof c === "string" && (ALL_COLUMNS as readonly string[]).includes(c);
+
+/** Fill in fields older saved prefs lack and drop anything unknown, so the list always renders. */
+export function normalizePrefs(p: Partial<Prefs>): Prefs {
+  const merged: Prefs = { ...DEFAULT_PREFS, ...p };
+  const cols = Array.isArray(p.columns) ? p.columns.filter(isColumn) : DEFAULT_COLUMNS;
+  merged.columns = cols.includes("fileName") ? cols : ["fileName", ...cols];
+  merged.sort = p.sort && isColumn(p.sort.key) && (p.sort.dir === "asc" || p.sort.dir === "desc") ? p.sort : DEFAULT_SORT;
+  merged.columnWidths = p.columnWidths && typeof p.columnWidths === "object" ? p.columnWidths : {};
+  return merged;
+}

@@ -67,7 +67,9 @@ pub async fn serve(State(s): State<Arc<Srv>>, headers: HeaderMap, method: axum::
     }
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|v| {
         let (a, b) = v.strip_prefix("bytes=")?.split_once('-')?;
-        Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+        // open-ended "bytes=N-" means to the end of the file
+        let b = if b.is_empty() { usize::MAX } else { b.parse::<usize>().ok()? };
+        Some((a.parse::<usize>().ok()?, b))
     });
     let trunc = s.truncate.load(Ordering::SeqCst);
     let (start, end, status) = match (range, s.ranges && !s.ignore_range.load(Ordering::SeqCst)) {

@@ -11,6 +11,9 @@ import { setLang } from "../i18n";
 
 let api: MockApi;
 
+const names = () =>
+  screen.getAllByRole("row").filter((r) => r.dataset.testid).map((r) => within(r).getAllByRole("cell")[0].textContent);
+
 async function mount() {
   await act(async () => {
     render(<App />);
@@ -55,10 +58,52 @@ describe("main window against the mock api", () => {
   it("sorts when a header is clicked", async () => {
     const user = userEvent.setup();
     await mount();
-    const names = () => screen.getAllByRole("row").filter((r) => r.dataset.testid).map((r) => within(r).getAllByRole("cell")[0].textContent);
+    await user.click(screen.getByRole("columnheader", { name: /File name/ })); // new key -> asc
     expect(names()[0]).toBe("album-flac.zip");
     await user.click(screen.getByRole("columnheader", { name: /File name/ })); // asc -> desc
     expect(names()[0]).toBe("ubuntu-24.04-desktop-amd64.iso");
+    expect((await api.getPrefs()).sort).toEqual({ key: "fileName", dir: "desc" }); // remembered
+  });
+
+  it("lists newest downloads first by default (start time, descending)", async () => {
+    await mount();
+    expect(useUi.getState().sort).toEqual({ key: "added", dir: "desc" });
+    expect(names().slice(0, 3)).toEqual(["ubuntu-24.04-desktop-amd64.iso", "ferry-setup-1.0.0.exe", "annual-report.pdf"]);
+    expect(screen.getByRole("columnheader", { name: /Added/ })).toHaveAttribute("aria-sort", "descending");
+  });
+
+  it("restores the saved sort order on start", async () => {
+    await api.setPrefs({ ...DEFAULT_PREFS, sort: { key: "size", dir: "asc" } });
+    await mount();
+    expect(useUi.getState().sort).toEqual({ key: "size", dir: "asc" });
+    expect(names()[0]).toBe("broken-link.7z"); // unknown size sorts first
+  });
+
+  it("right-clicking a header lets you choose columns, and the choice is saved", async () => {
+    const user = userEvent.setup();
+    await mount();
+    expect(screen.queryByRole("columnheader", { name: /URL/ })).not.toBeInTheDocument();
+    await user.pointer({ keys: "[MouseRight]", target: screen.getByRole("columnheader", { name: /Speed/ }) });
+    const menu = screen.getByRole("menu", { name: /Columns/ });
+    expect(within(menu).getByRole("menuitemcheckbox", { name: /File name/ })).toBeDisabled(); // always shown
+    await user.click(within(menu).getByRole("menuitemcheckbox", { name: /Speed/ }));
+    await user.click(within(menu).getByRole("menuitemcheckbox", { name: /URL/ }));
+    expect(screen.queryByRole("columnheader", { name: /Speed/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: /URL/ })).toBeInTheDocument();
+    const saved = (await api.getPrefs()).columns;
+    expect(saved).not.toContain("speed");
+    expect(saved).toContain("url");
+    await user.click(within(menu).getByRole("menuitem", { name: /Reset columns/ }));
+    expect(screen.getByRole("columnheader", { name: /Speed/ })).toBeInTheDocument();
+    expect(screen.queryByRole("columnheader", { name: /URL/ })).not.toBeInTheDocument();
+  });
+
+  it("shows a download that is waiting for a free connection", async () => {
+    await mount();
+    act(() => {
+      useDownloads.setState((s) => ({ items: { ...s.items, 4: { ...s.items[4], speedBps: 0, connections: 0 } } }));
+    });
+    expect(within(screen.getByTestId("row-4")).getByText(/Waiting for a connection/)).toBeInTheDocument();
   });
 
   it("supports multi-select with ctrl and shift", async () => {

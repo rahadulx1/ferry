@@ -74,3 +74,11 @@ describe("progress throttle", () => {
     expect(flush).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("connection count", () => {
+  it("progress events carry how many connections are open", () => {
+    const state = toMap([dl({ id: 1, status: "downloading" })]);
+    const next = applyProgress(state, [{ type: "progress", id: 1, downloaded: 5, total: 10, speed_bps: 0, connections: 0 }], 1);
+    expect(next[1].connections).toBe(0);
+  });
+});

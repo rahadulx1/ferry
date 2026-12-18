@@ -284,3 +284,72 @@ async fn host_backoff_takes_effect_even_when_all_slots_are_busy() {
     assert!(second.is_err(), "second connection should wait: cap was reduced");
     drop(p1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_sharing_a_host_split_its_connection_cap() {
+    // A takes all 4 slots; B arrives later and must get its share within moments,
+    // not after one of A's 2 MiB segments finishes (~1.3 s at this pace).
+    let (url, srv) = start(8 * 1024 * 1024, true, 10).await;
+    let hosts = Arc::new(ferry_core::HostLimits::new(4));
+    let dir = tempdir();
+    let opts = |h: &Arc<ferry_core::HostLimits>| {
+        let mut o = fast();
+        o.connections = 4;
+        o.hosts = Some(h.clone());
+        o
+    };
+    let a = tokio::spawn({
+        let (url, dest, o) = (url.clone(), dir.join("a.bin"), opts(&hosts));
+        async move { download(&url, &dest, o).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let first_byte = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let mut ob = opts(&hosts);
+    ob.on_progress = Some(Arc::new({
+        let fb = first_byte.clone();
+        move |p: ferry_core::Progress| {
+            if p.downloaded > 0 {
+                fb.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+            }
+        }
+    }));
+    let t0 = std::time::Instant::now();
+    let b = tokio::spawn({
+        let (url, dest) = (url.clone(), dir.join("b.bin"));
+        async move { download(&url, &dest, ob).await }
+    });
+    a.await.unwrap().unwrap();
+    b.await.unwrap().unwrap();
+    let waited = first_byte.lock().unwrap().expect("B made progress") - t0;
+    assert!(waited < Duration::from_millis(700), "B waited {waited:?} for a connection");
+    assert!(srv.max_inflight.load(Ordering::SeqCst) <= 4, "cap exceeded: {}", srv.max_inflight.load(Ordering::SeqCst));
+    assert!(std::fs::read(dir.join("a.bin")).unwrap() == srv.body);
+    assert!(std::fs::read(dir.join("b.bin")).unwrap() == srv.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_host_cap_is_fully_used_when_it_does_not_divide_evenly() {
+    // 3 downloads, cap 8: fair shares are 2 each, but the 2 spare slots must not sit idle.
+    let (url, srv) = start(16 * 1024 * 1024, true, 10).await;
+    let hosts = Arc::new(ferry_core::HostLimits::new(8));
+    let dir = tempdir();
+    let mut tasks = vec![];
+    for i in 0..3 {
+        let mut o = fast();
+        o.connections = 8;
+        o.hosts = Some(hosts.clone());
+        let (url, dest) = (url.clone(), dir.join(format!("{i}.bin")));
+        tasks.push(tokio::spawn(async move { download(&url, &dest, o).await }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await; // all three running
+    let mut peak = 0;
+    for _ in 0..20 {
+        peak = peak.max(srv.inflight.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    assert_eq!(peak, 8, "steady-state connections {peak}, expected the full cap");
+    assert!(srv.max_inflight.load(Ordering::SeqCst) <= 8);
+}

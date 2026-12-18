@@ -1,4 +1,4 @@
-import type { Category, Download, Queue } from "../api/types";
+import type { Category, ColumnId, Download, Queue, SortState } from "../api/types";
 
 /** What the left tree has selected. */
 export type TreeNode =
@@ -52,11 +52,8 @@ export function countFor(list: Download[], node: TreeNode, cats: Category[], ext
   return list.reduce((n, d) => n + (matchesNode(d, node, cats, extra) ? 1 : 0), 0);
 }
 
-export type SortKey = "fileName" | "size" | "status" | "timeLeft" | "speed" | "lastTry" | "description";
-export interface SortState {
-  key: SortKey;
-  dir: "asc" | "desc";
-}
+export type SortKey = ColumnId;
+export type { SortState };
 
 const statusRank: Record<Download["status"], number> = { downloading: 0, queued: 1, paused: 2, failed: 3, completed: 4 };
 
@@ -64,13 +61,23 @@ function sortValue(d: Download, key: SortKey): number | string {
   switch (key) {
     case "fileName": return d.fileName.toLowerCase();
     case "size": return d.size ?? -1;
+    case "downloaded": return d.downloaded;
     case "status": return statusRank[d.status];
     case "timeLeft": return d.size != null && d.speedBps > 0 ? (d.size - d.downloaded) / d.speedBps : Number.POSITIVE_INFINITY;
     case "speed": return d.speedBps;
+    case "connections": return d.connections ?? 0;
+    case "added": return d.createdAt;
+    case "finished": return d.finishedAt ?? -1;
     case "lastTry": return d.lastTry;
+    case "saveTo": return d.savePath.toLowerCase();
+    case "url": return d.url.toLowerCase();
     case "description": return d.description.toLowerCase();
   }
 }
+
+/** Text columns sort A→Z first; numbers and dates biggest/newest first. */
+export const firstDir = (key: SortKey): SortState["dir"] =>
+  key === "fileName" || key === "saveTo" || key === "url" || key === "description" || key === "status" ? "asc" : "desc";
 
 /** Stable sort; ties fall back to id so rows never jump around between ticks. */
 export function sortDownloads(list: Download[], sort: SortState | null): Download[] {

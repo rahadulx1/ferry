@@ -25,7 +25,15 @@ use tokio::sync::broadcast;
 pub enum Event {
     Added { id: i64 },
     Status { id: i64, status: Status, error: Option<String> },
-    Progress { id: i64, downloaded: u64, total: Option<u64>, speed_bps: u64 },
+    Progress {
+        id: i64,
+        downloaded: u64,
+        total: Option<u64>,
+        speed_bps: u64,
+        /// Open connections; 0 = waiting for a free slot on a busy server.
+        #[serde(default)]
+        connections: u32,
+    },
     Removed { id: i64 },
     /// A queue has nothing left to run; the app layer performs `after_finish`.
     QueueFinished { queue_id: i64, after_finish: String },
@@ -332,7 +340,13 @@ impl Manager {
         let me = self.clone();
         let progress = Arc::new(move |p: ExternalProgress| {
             me.0.live.lock().unwrap().insert(id, (p.downloaded, p.total, p.speed_bps));
-            me.emit(Event::Progress { id, downloaded: p.downloaded, total: p.total, speed_bps: p.speed_bps });
+            me.emit(Event::Progress {
+                id,
+                downloaded: p.downloaded,
+                total: p.total,
+                speed_bps: p.speed_bps,
+                connections: 1, // external tools (yt-dlp, ffmpeg) manage their own
+            });
         });
         let file = runner.run(ExternalJob { id, url: d.url.clone(), dir, opts, cancel, progress }).await?;
         let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(d.file_name);
@@ -579,7 +593,13 @@ impl Manager {
             cancel,
             on_progress: Some(Arc::new(move |p: Progress| {
                 me.0.live.lock().unwrap().insert(id, (p.downloaded, p.total, p.speed_bps));
-                me.emit(Event::Progress { id, downloaded: p.downloaded, total: p.total, speed_bps: p.speed_bps });
+                me.emit(Event::Progress {
+                    id,
+                    downloaded: p.downloaded,
+                    total: p.total,
+                    speed_bps: p.speed_bps,
+                    connections: p.connections,
+                });
             })),
             ..Default::default()
         };

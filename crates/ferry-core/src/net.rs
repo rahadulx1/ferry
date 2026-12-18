@@ -74,7 +74,13 @@ impl NetOptions {
     }
 
     pub fn build_client(&self) -> Result<Client> {
+        // HTTP/1.1 only: with HTTP/2 reqwest multiplexes every range request to a host
+        // over ONE TCP connection, so "8 connections" would share one congestion window
+        // and segmenting would gain nothing. Separate connections are the whole point.
         let mut b = Client::builder()
+            .http1_only()
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(32)
             .connect_timeout(std::time::Duration::from_secs(30))
             .read_timeout(std::time::Duration::from_secs(60)); // stalled servers fail and get retried
         if let Some(ua) = &self.user_agent {

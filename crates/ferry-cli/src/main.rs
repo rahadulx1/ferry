@@ -379,8 +379,13 @@ async fn run(cli: Cli) -> Res<()> {
             c.subscribe().await?;
             while let Some(e) = c.next_event().await? {
                 match e {
-                    EventMsg::Progress { id, downloaded, total, speed_bps } => {
-                        println!("#{id} {} / {} at {}/s", human(downloaded), total.map(human).unwrap_or("?".into()), human(speed_bps))
+                    EventMsg::Progress { id, downloaded, total, speed_bps, connections } => {
+                        let done = total.map(human).unwrap_or("?".into());
+                        if connections == 0 && speed_bps == 0 {
+                            println!("#{id} {} / {done} waiting for a connection", human(downloaded))
+                        } else {
+                            println!("#{id} {} / {done} at {}/s ({connections} conn)", human(downloaded), human(speed_bps))
+                        }
                     }
                     other => println!("{}", serde_json::to_string(&other)?),
                 }

@@ -87,7 +87,7 @@ async fn pause_and_resume() {
 #[tokio::test]
 async fn expired_link_fails_then_refresh_resumes() {
     let (url, srv) = start(512 * 1024, true, 0).await;
-    srv.forbid_after.store(1, Ordering::SeqCst);
+    srv.forbid_after.store(0, Ordering::SeqCst);
     let dir = tempdir();
     let m = mgr(&dir).await;
     let id = m.add(req(&url)).await.unwrap();

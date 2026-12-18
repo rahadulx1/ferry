@@ -8,6 +8,10 @@ struct Gate {
     cap: AtomicUsize,
     /// Permits still to be retired when their holders release them (back-off while busy).
     debt: AtomicUsize,
+    /// Downloads currently using this host; the cap is shared evenly between them.
+    users: AtomicUsize,
+    /// Connections queued for a slot right now.
+    waiting: AtomicUsize,
 }
 
 /// A connection slot; releasing it pays down any back-off debt instead of freeing it.
@@ -51,15 +55,22 @@ impl HostLimits {
                     sem: Arc::new(Semaphore::new(self.default_cap)),
                     cap: AtomicUsize::new(self.default_cap),
                     debt: AtomicUsize::new(0),
+                    users: AtomicUsize::new(0),
+                    waiting: AtomicUsize::new(0),
                 })
             })
             .clone()
     }
 
     pub async fn acquire(&self, host: &str) -> HostPermit {
+        acquire_on(self.gate(host)).await
+    }
+
+    /// Join the downloads sharing `host`'s connection cap (until the handle is dropped).
+    pub fn register(&self, host: &str) -> HostUser {
         let gate = self.gate(host);
-        let permit = gate.sem.clone().acquire_owned().await.expect("semaphore never closed");
-        HostPermit { permit: Some(permit), gate }
+        gate.users.fetch_add(1, Ordering::SeqCst);
+        HostUser { gate }
     }
 
     /// Back off after a 429/503: allow one fewer connection to this host (minimum 1).
@@ -76,6 +87,51 @@ impl HostLimits {
 
     pub fn cap(&self, host: &str) -> usize {
         self.gate(host).cap.load(Ordering::SeqCst)
+    }
+}
+
+async fn acquire_on(gate: Arc<Gate>) -> HostPermit {
+    struct Waiting<'a>(&'a AtomicUsize);
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    gate.waiting.fetch_add(1, Ordering::SeqCst);
+    let w = Waiting(&gate.waiting);
+    let permit = gate.sem.clone().acquire_owned().await.expect("semaphore never closed");
+    drop(w);
+    HostPermit { permit: Some(permit), gate }
+}
+
+/// One download's membership of a host's connection pool.
+pub struct HostUser {
+    gate: Arc<Gate>,
+}
+
+impl HostUser {
+    /// This download's fair number of connections: the cap split evenly, at least 1.
+    pub fn share(&self) -> usize {
+        let users = self.gate.users.load(Ordering::SeqCst).max(1);
+        (self.gate.cap.load(Ordering::SeqCst) / users).max(1)
+    }
+    /// Someone (any download) is queued for a connection to this host.
+    pub fn contended(&self) -> bool {
+        self.gate.waiting.load(Ordering::SeqCst) > 0
+    }
+    pub async fn acquire(&self) -> HostPermit {
+        acquire_on(self.gate.clone()).await
+    }
+    /// A slot only if one is free right now (never queues, so it never makes others yield).
+    pub fn try_acquire(&self) -> Option<HostPermit> {
+        let permit = self.gate.sem.clone().try_acquire_owned().ok()?;
+        Some(HostPermit { permit: Some(permit), gate: self.gate.clone() })
+    }
+}
+
+impl Drop for HostUser {
+    fn drop(&mut self) {
+        self.gate.users.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

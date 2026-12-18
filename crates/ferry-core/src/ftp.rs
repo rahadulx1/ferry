@@ -158,7 +158,7 @@ async fn attempt(t: &Target, dest: &Path, part: &Path, opts: &DownloadOptions, s
         if let Some(cb) = &opts.on_progress {
             let dt = last_t.elapsed();
             if dt >= Duration::from_millis(250) || Some(got) == size {
-                cb(Progress { downloaded: got, total: size, speed_bps: ((got - last_bytes) as f64 / dt.as_secs_f64().max(0.001)) as u64, segments: vec![] });
+                cb(Progress { downloaded: got, total: size, speed_bps: ((got - last_bytes) as f64 / dt.as_secs_f64().max(0.001)) as u64, segments: vec![], connections: 1 });
                 last_t = Instant::now();
                 last_bytes = got;
             }

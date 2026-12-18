@@ -18,6 +18,7 @@ export function applyProgress(state: DownloadMap, batch: ProgressEvent[], at: nu
       downloaded: e.downloaded,
       size: e.total ?? d.size,
       speedBps: e.speed_bps,
+      connections: e.connections ?? d.connections,
       lastTry: at,
     };
   }

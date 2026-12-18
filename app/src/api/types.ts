@@ -16,6 +16,8 @@ export interface Download {
   createdAt: number; // epoch seconds
   finishedAt: number | null;
   speedBps: number; // live, 0 when idle
+  /** Live: open connections; 0 while waiting for a free slot on a busy server. */
+  connections?: number;
   lastTry: number; // epoch ms of the last status/progress change
   description: string;
 }
@@ -48,6 +50,21 @@ export interface CoreSettings {
   userAgent: string | null;
 }
 
+/** Columns of the download list, in display order. */
+export const ALL_COLUMNS = [
+  "fileName", "size", "downloaded", "status", "timeLeft", "speed", "connections",
+  "added", "finished", "lastTry", "saveTo", "url", "description",
+] as const;
+export type ColumnId = (typeof ALL_COLUMNS)[number];
+export const DEFAULT_COLUMNS: ColumnId[] = ["fileName", "size", "status", "timeLeft", "speed", "added", "description"];
+
+export interface SortState {
+  key: ColumnId;
+  dir: "asc" | "desc";
+}
+/** Newest first by start time. */
+export const DEFAULT_SORT: SortState = { key: "added", dir: "desc" };
+
 export interface SiteLogin {
   host: string;
   username: string;
@@ -73,6 +90,11 @@ export interface Prefs {
   extraExtensions: Record<string, string>;
   /** Descriptions are not stored by the engine yet; kept here by download id. */
   descriptions: Record<string, string>;
+  /** Visible list columns (file name is always shown). */
+  columns: ColumnId[];
+  /** Column widths in px, by column id. */
+  columnWidths: Record<string, number>;
+  sort: SortState;
 }
 
 export const DEFAULT_PREFS: Prefs = {
@@ -91,6 +113,9 @@ export const DEFAULT_PREFS: Prefs = {
   saveTo: {},
   extraExtensions: {},
   descriptions: {},
+  columns: DEFAULT_COLUMNS,
+  columnWidths: {},
+  sort: DEFAULT_SORT,
 };
 
 export interface AddArgs {
@@ -108,7 +133,7 @@ export interface AddArgs {
 export type CoreEvent =
   | { type: "added"; id: number }
   | { type: "status"; id: number; status: Status; error: string | null }
-  | { type: "progress"; id: number; downloaded: number; total: number | null; speed_bps: number }
+  | { type: "progress"; id: number; downloaded: number; total: number | null; speed_bps: number; connections?: number }
   | { type: "removed"; id: number }
   | { type: "queue_finished"; queue_id: number; after_finish: string };
 

@@ -121,7 +121,14 @@ pub struct DownloadInfo {
 pub enum EventMsg {
     Added { id: i64 },
     Status { id: i64, status: String, error: Option<String> },
-    Progress { id: i64, downloaded: u64, total: Option<u64>, speed_bps: u64 },
+    Progress {
+        id: i64,
+        downloaded: u64,
+        total: Option<u64>,
+        speed_bps: u64,
+        #[serde(default)]
+        connections: u32,
+    },
     Removed { id: i64 },
     QueueFinished { queue_id: i64, after_finish: String },
 }

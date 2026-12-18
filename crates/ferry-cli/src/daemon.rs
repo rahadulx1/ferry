@@ -20,7 +20,9 @@ pub fn to_event(e: Event) -> EventMsg {
     match e {
         Event::Added { id } => EventMsg::Added { id },
         Event::Status { id, status, error } => EventMsg::Status { id, status: status_str(status), error },
-        Event::Progress { id, downloaded, total, speed_bps } => EventMsg::Progress { id, downloaded, total, speed_bps },
+        Event::Progress { id, downloaded, total, speed_bps, connections } => {
+            EventMsg::Progress { id, downloaded, total, speed_bps, connections }
+        }
         Event::Removed { id } => EventMsg::Removed { id },
         Event::QueueFinished { queue_id, after_finish } => EventMsg::QueueFinished { queue_id, after_finish },
     }
