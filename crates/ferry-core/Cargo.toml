@@ -17,6 +17,7 @@ md-5 = "0.10"
 base64 = "0.22"
 fs4 = "0.13"
 tracing = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 toml = "0.8"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] }
 

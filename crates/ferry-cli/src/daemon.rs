@@ -143,14 +143,22 @@ fn lock_data_dir(data_dir: &Path) -> Result<std::fs::File, Box<dyn std::error::E
     }
 }
 
-pub async fn start(data_dir: &Path) -> Result<(Manager, ServerHandle, std::fs::File), Box<dyn std::error::Error>> {
+/// Returns the manager, the server, the instance lock and a signal that fires when a queue's
+/// "exit" after-finish action asks the service to quit.
+pub async fn start(
+    data_dir: &Path,
+) -> Result<(Manager, ServerHandle, std::fs::File, Arc<tokio::sync::Notify>), Box<dyn std::error::Error>> {
     let lock = lock_data_dir(data_dir)?;
     let manager = Manager::open(data_dir).await?;
+    let exit = Arc::new(tokio::sync::Notify::new());
+    let e2 = exit.clone();
+    manager.set_post_actions(ferry_core::scheduler::SystemActions::new(move || e2.notify_one()));
+    manager.spawn_scheduler(std::time::Duration::from_secs(30));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))?;
     }
     let server = ferry_ipc::serve(&ferry_ipc::endpoint_path(data_dir), CoreHandler::new(manager.clone())).await?;
-    Ok((manager, server, lock))
+    Ok((manager, server, lock, exit))
 }

@@ -257,3 +257,85 @@ async fn import_reports_failures_and_export_round_trips() {
     let exported = m.export_list().await.unwrap();
     assert_eq!(ferry_core::batch::parse_list(&exported), vec![format!("{url}?a=1"), format!("{url}?a=2")]);
 }
+
+use ferry_core::scheduler::{AfterFinish, FakeClock, LocalTime, RecordingActions, Weekday};
+
+fn at(h: u16) -> LocalTime {
+    LocalTime { weekday: Weekday::Mon, minutes: h * 60 }
+}
+
+async fn set_schedule(m: &Manager, json: Option<&str>, after: &str) {
+    let mut q = m.store().queues().await.unwrap().remove(0);
+    q.schedule = json.map(str::to_owned);
+    q.after_finish = after.into();
+    m.store().update_queue(&q).await.unwrap();
+}
+
+#[tokio::test]
+async fn queue_outside_its_window_does_not_start_then_starts_when_it_opens() {
+    let (url, _s) = start(20 * 1024, true, 0).await;
+    let m = mgr(&tempdir()).await;
+    let clock = FakeClock::new(at(8));
+    m.set_clock(clock.clone());
+    set_schedule(&m, Some(r#"{"start":"22:00","stop":"23:00"}"#), "none").await;
+    let id = m.add(AddRequest { file_name: Some("s.bin".into()), ..req(&url) }).await.unwrap();
+    m.schedule_tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(m.store().get(id).await.unwrap().status, Status::Queued);
+    clock.set(at(22));
+    m.schedule_tick().await.unwrap();
+    wait_for(&m, id, Status::Completed).await;
+}
+
+#[tokio::test]
+async fn running_download_stops_at_stop_time_and_resumes_next_window() {
+    let (url, srv) = start(400 * 1024, true, 40).await;
+    let m = mgr(&tempdir()).await;
+    let clock = FakeClock::new(at(22));
+    m.set_clock(clock.clone());
+    set_schedule(&m, Some(r#"{"start":"22:00","stop":"23:00"}"#), "none").await;
+    let id = m.add(AddRequest { file_name: Some("s.bin".into()), ..req(&url) }).await.unwrap();
+    wait_for(&m, id, Status::Downloading).await;
+    clock.set(at(23));
+    m.schedule_tick().await.unwrap();
+    wait_for(&m, id, Status::Queued).await; // waiting for the next window, not paused
+    clock.set(at(22));
+    m.schedule_tick().await.unwrap();
+    wait_for(&m, id, Status::Completed).await;
+    let d = m.store().get(id).await.unwrap();
+    assert!(std::fs::read(&d.save_path).unwrap() == srv.body);
+}
+
+#[tokio::test]
+async fn user_pause_is_not_overridden_by_the_scheduler() {
+    let (url, _s) = start(400 * 1024, true, 40).await;
+    let m = mgr(&tempdir()).await;
+    let clock = FakeClock::new(at(22));
+    m.set_clock(clock.clone());
+    set_schedule(&m, Some(r#"{"start":"22:00","stop":"23:00"}"#), "none").await;
+    let id = m.add(AddRequest { file_name: Some("s.bin".into()), ..req(&url) }).await.unwrap();
+    wait_for(&m, id, Status::Downloading).await;
+    m.pause(id).await.unwrap();
+    wait_for(&m, id, Status::Paused).await;
+    m.schedule_tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(m.store().get(id).await.unwrap().status, Status::Paused);
+}
+
+#[tokio::test]
+async fn after_finish_action_runs_once_through_the_injected_handler() {
+    let (url, _s) = start(10 * 1024, true, 0).await;
+    let m = mgr(&tempdir()).await;
+    let rec = std::sync::Arc::new(RecordingActions::default());
+    m.set_post_actions(rec.clone());
+    set_schedule(&m, None, "command:echo done").await;
+    let id = m.add(AddRequest { file_name: Some("a.bin".into()), ..req(&url) }).await.unwrap();
+    wait_for(&m, id, Status::Completed).await;
+    for _ in 0..100 {
+        if !rec.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(*rec.0.lock().unwrap(), vec![AfterFinish::Command("echo done".into())]);
+}

@@ -161,11 +161,12 @@ async fn run(cli: Cli) -> Res<()> {
             std::fs::create_dir_all(&dir)?;
             let file = tracing_appender::rolling::daily(dir.join("logs"), "ferry.log");
             tracing_subscriber::fmt().with_writer(file).with_ansi(false).init();
-            let (_manager, mut server, _lock) = ferry_cli::daemon::start(&dir).await?;
+            let (_manager, mut server, _lock, exit) = ferry_cli::daemon::start(&dir).await?;
             eprintln!("ferry service running ({})", dir.display());
             tokio::select! {
                 _ = server.stopped() => {}
                 _ = tokio::signal::ctrl_c() => server.stop(),
+                _ = exit.notified() => server.stop(),
             }
             // downloads in flight keep their segment state and resume on next start
         }

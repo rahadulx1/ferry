@@ -11,6 +11,7 @@ pub mod net;
 pub mod settings;
 pub mod store;
 pub mod probe;
+pub mod scheduler;
 pub mod segment;
 
 pub use download::{download, DownloadOptions, Progress};

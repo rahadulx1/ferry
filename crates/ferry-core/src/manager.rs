@@ -7,11 +7,12 @@ use crate::hosts::HostLimits;
 use crate::limiter::Limiter;
 use crate::net::NetOptions;
 use crate::probe::probe;
+use crate::scheduler::{AfterFinish, Clock, NoActions, PostActions, Schedule, SystemClock};
 use crate::settings::Settings;
 use crate::store::{DownloadRow, RunOpts, SavedHeaders, Status, Store};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -62,6 +63,10 @@ struct Inner {
     running: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     live: Mutex<HashMap<i64, (u64, Option<u64>, u64)>>,
     add_lock: tokio::sync::Mutex<()>,
+    clock: RwLock<Arc<dyn Clock>>,
+    actions: RwLock<Arc<dyn PostActions>>,
+    /// Downloads the scheduler stopped at a queue's stop time: they go back to `Queued`, not `Paused`.
+    sched_stopped: Mutex<HashSet<i64>>,
     sched: tokio::sync::Mutex<()>,
     events: broadcast::Sender<Event>,
     backoff_base: Duration,
@@ -120,6 +125,9 @@ impl Manager {
             running: Default::default(),
             live: Default::default(),
             add_lock: tokio::sync::Mutex::new(()),
+            clock: RwLock::new(Arc::new(SystemClock)),
+            actions: RwLock::new(Arc::new(NoActions)),
+            sched_stopped: Default::default(),
             sched: tokio::sync::Mutex::new(()),
             events: tx,
             backoff_base: Duration::from_secs(1),
@@ -142,6 +150,58 @@ impl Manager {
         self.0.settings.write().unwrap().speed_limit = bps;
         self.0.limiter.set_rate(bps);
     }
+    /// Replace the clock queue schedules are checked against (tests inject a fake).
+    pub fn set_clock(&self, c: Arc<dyn Clock>) {
+        *self.0.clock.write().unwrap() = c;
+    }
+    /// Install the handler for after-finish actions (exit, sleep, shutdown, command).
+    pub fn set_post_actions(&self, a: Arc<dyn PostActions>) {
+        *self.0.actions.write().unwrap() = a;
+    }
+
+    /// May this queue run right now? A missing or unparsable schedule never blocks it.
+    fn queue_open(&self, q: &crate::store::Queue) -> bool {
+        let Some(json) = &q.schedule else { return true };
+        match Schedule::parse(json) {
+            Ok(s) => s.is_active(self.0.clock.read().unwrap().now()),
+            Err(e) => {
+                tracing::warn!(queue = q.id, "ignoring invalid schedule: {e}");
+                true
+            }
+        }
+    }
+
+    /// Enforce queue schedules: stop running downloads of queues whose window has closed
+    /// (they wait as `Queued`) and start the ones whose window has opened. Call it about
+    /// every 30 seconds; `spawn_scheduler` does that.
+    pub async fn schedule_tick(&self) -> Result<()> {
+        for q in self.0.store.queues().await? {
+            if self.queue_open(&q) {
+                continue;
+            }
+            for d in self.0.store.list().await?.into_iter().filter(|d| d.queue_id == q.id) {
+                let flag = self.0.running.lock().unwrap().get(&d.id).cloned();
+                if let Some(f) = flag {
+                    self.0.sched_stopped.lock().unwrap().insert(d.id);
+                    f.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        self.kick().await
+    }
+
+    pub fn spawn_scheduler(&self, every: Duration) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                if let Err(e) = this.schedule_tick().await {
+                    tracing::warn!("scheduler tick failed: {e}");
+                }
+            }
+        })
+    }
+
     fn emit(&self, e: Event) {
         let _ = self.0.events.send(e);
     }
@@ -248,7 +308,10 @@ impl Manager {
     pub async fn pause(&self, id: i64) -> Result<()> {
         let flag = self.0.running.lock().unwrap().get(&id).cloned();
         match flag {
-            Some(f) => f.store(true, Ordering::SeqCst), // the task records Paused
+            Some(f) => {
+                self.0.sched_stopped.lock().unwrap().remove(&id); // the user's pause wins over the scheduler's
+                f.store(true, Ordering::SeqCst) // the task records Paused
+            }
             None => {
                 let d = self.0.store.get(id).await?;
                 if d.status == Status::Queued {
@@ -335,6 +398,9 @@ impl Manager {
     async fn kick_inner(&self) -> Result<()> {
         let _guard = self.0.sched.lock().await;
         for q in self.0.store.queues().await? {
+            if !self.queue_open(&q) {
+                continue;
+            }
             let rows: Vec<_> = self.0.store.list().await?.into_iter().filter(|d| d.queue_id == q.id).collect();
             let mut running = rows.iter().filter(|d| d.status == Status::Downloading).count() as u32;
             for d in rows.iter().filter(|d| d.status == Status::Queued) {
@@ -357,6 +423,7 @@ impl Manager {
         let result = self.run_inner(id, cancel).await;
         let (status, err) = match &result {
             Ok(()) => (Status::Completed, None),
+            Err(Error::Cancelled) if self.0.sched_stopped.lock().unwrap().remove(&id) => (Status::Queued, None),
             Err(Error::Cancelled) => (Status::Paused, None),
             Err(e) => (Status::Failed, Some(e.to_string())),
         };
@@ -386,7 +453,12 @@ impl Manager {
         if !busy {
             if let Ok(qs) = self.0.store.queues().await {
                 if let Some(q) = qs.into_iter().find(|q| q.id == d.queue_id) {
+                    let action = AfterFinish::parse(&q.after_finish);
                     self.emit(Event::QueueFinished { queue_id: q.id, after_finish: q.after_finish });
+                    if action != AfterFinish::None {
+                        let actions = self.0.actions.read().unwrap().clone();
+                        actions.perform(&action);
+                    }
                 }
             }
         }
