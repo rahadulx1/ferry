@@ -1,4 +1,5 @@
 //! ferry-core: the Ferry download engine (probe, segment, rebalance, resume).
+pub mod batch;
 pub mod category;
 pub mod checksum;
 pub mod download;
@@ -19,6 +20,6 @@ pub use checksum::{Algo, Checksum};
 pub use hosts::HostLimits;
 pub use limiter::Limiter;
 pub use net::NetOptions;
-pub use manager::{AddRequest, Event, Manager};
+pub use manager::{AddRequest, BatchOutcome, Event, Manager};
 pub use settings::Settings;
 pub use store::{DownloadRow, Queue, Status, Store};

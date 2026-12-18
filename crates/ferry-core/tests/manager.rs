@@ -228,3 +228,32 @@ async fn checksum_and_limits_survive_a_restart() {
     m2.resume(id).await.unwrap();
     wait_for(&m2, id, Status::Failed).await; // the bad checksum is still enforced
 }
+
+#[tokio::test]
+async fn pattern_adds_every_expanded_url_in_order() {
+    let (url, _s) = start(8 * 1024, true, 0).await;
+    let dir = tempdir();
+    let m = mgr(&dir).await;
+    let out = m.add_pattern(&format!("{url}?n=[01-03]"), AddRequest { start: true, ..Default::default() }).await.unwrap();
+    assert_eq!(out.ids.len(), 3);
+    assert!(out.failed.is_empty());
+    for id in &out.ids {
+        wait_for(&m, *id, Status::Completed).await;
+    }
+    let urls: Vec<_> = futures_util::future::join_all(out.ids.iter().map(|i| m.store().get(*i))).await.into_iter().map(|r| r.unwrap().url).collect();
+    assert!(urls[0].ends_with("?n=01") && urls[2].ends_with("?n=03"));
+}
+
+#[tokio::test]
+async fn import_reports_failures_and_export_round_trips() {
+    let (url, _s) = start(4 * 1024, true, 0).await;
+    let dir = tempdir();
+    let m = mgr(&dir).await;
+    let text = format!("# list\n{url}?a=1\nhttp://127.0.0.1:1/nope\n\n{url}?a=2\n");
+    let out = m.import_list(&text, AddRequest::default()).await.unwrap();
+    assert_eq!(out.ids.len(), 2);
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(out.failed[0].0, "http://127.0.0.1:1/nope");
+    let exported = m.export_list().await.unwrap();
+    assert_eq!(ferry_core::batch::parse_list(&exported), vec![format!("{url}?a=1"), format!("{url}?a=2")]);
+}

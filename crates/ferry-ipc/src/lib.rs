@@ -4,7 +4,7 @@ pub mod frame;
 pub mod message;
 pub mod transport;
 
-pub use message::{AddParams, DownloadInfo, EventMsg, Request, Response, PROTOCOL_VERSION};
+pub use message::{AddParams, DownloadInfo, FailedAdd, EventMsg, Request, Response, PROTOCOL_VERSION};
 pub use transport::{endpoint_path, serve, Client, Handler, ServerHandle};
 
 #[derive(Debug, thiserror::Error)]

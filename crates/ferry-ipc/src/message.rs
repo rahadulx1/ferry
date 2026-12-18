@@ -38,6 +38,19 @@ pub enum Request {
     Subscribe,
     /// Ask the running app/daemon to quit.
     Shutdown,
+    /// Expand a `file[001-100].zip` pattern and add every URL (`params.url` is ignored).
+    AddBatch { pattern: String, params: AddParams },
+    /// Add every URL of a text list (one per line, `#` comments).
+    Import { text: String, params: AddParams },
+    /// All download URLs as an importable text list.
+    Export,
+}
+
+/// A URL a batch could not add, with the reason.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FailedAdd {
+    pub url: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,6 +82,8 @@ pub enum Response {
     Ok,
     Pong { version: u32, app_version: String },
     Added { id: i64 },
+    AddedMany { ids: Vec<i64>, failed: Vec<FailedAdd> },
+    Text { text: String },
     Downloads { downloads: Vec<DownloadInfo> },
     Event { event: EventMsg },
     Error { message: String },
@@ -86,5 +101,18 @@ mod tests {
         assert_eq!(r, Request::Add(AddParams { url: "http://x/y".into(), ..Default::default() }));
         let j = serde_json::to_string(&Response::Added { id: 1 }).unwrap();
         assert_eq!(j, r#"{"type":"added","id":1}"#);
+    }
+
+    #[test]
+    fn batch_messages_round_trip_and_old_ones_still_parse() {
+        let r = Request::AddBatch { pattern: "http://h/f[1-3]".into(), params: AddParams { start: true, ..Default::default() } };
+        let j = serde_json::to_string(&r).unwrap();
+        assert!(j.starts_with(r#"{"cmd":"add_batch","pattern":"http://h/f[1-3]""#), "{j}");
+        assert_eq!(serde_json::from_str::<Request>(&j).unwrap(), r);
+        assert_eq!(serde_json::to_string(&Request::Export).unwrap(), r#"{"cmd":"export"}"#);
+        let m = Response::AddedMany { ids: vec![1, 2], failed: vec![FailedAdd { url: "u".into(), error: "e".into() }] };
+        assert_eq!(serde_json::from_str::<Response>(&serde_json::to_string(&m).unwrap()).unwrap(), m);
+        // a v1 client message is unchanged
+        assert_eq!(serde_json::from_str::<Request>(r#"{"cmd":"pause_all"}"#).unwrap(), Request::PauseAll);
     }
 }

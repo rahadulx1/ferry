@@ -217,3 +217,29 @@ async fn relative_dir_is_resolved_against_the_cli_working_directory() {
     let saved = v["save_path"].as_str().unwrap().to_owned();
     assert!(saved.starts_with(cwd.canonicalize().unwrap().to_str().unwrap()), "{saved}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pattern_import_and_export() {
+    let url = http().await;
+    let (dir, dl) = (tmp("batch"), tmp("batch-dl"));
+    let _d = start_daemon(&dir, &dl).await;
+
+    let o = ferry_async(&dir, &["add", "--pattern", &format!("{url}?p=[1-3]"), "--later"]).await;
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(text(&o).contains("added 3"), "{}", text(&o));
+
+    let list = dl.join("urls.txt");
+    std::fs::write(&list, format!("# comment\n{url}?i=1\nhttp://127.0.0.1:1/bad\n")).unwrap();
+    let o = ferry_async(&dir, &["import", list.to_str().unwrap(), "--later"]).await;
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(text(&o).contains("added 1"), "{}", text(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("http://127.0.0.1:1/bad"));
+
+    let out = dl.join("out.txt");
+    let o = ferry_async(&dir, &["export", out.to_str().unwrap()]).await;
+    assert!(o.status.success());
+    let exported = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(exported.lines().count(), 4, "{exported}");
+    // export to stdout
+    assert_eq!(text(&ferry_async(&dir, &["export"]).await), exported);
+}

@@ -47,6 +47,13 @@ pub struct AddRequest {
     pub start: bool,
 }
 
+/// Result of adding many URLs at once: ids in order, plus the URLs that could not be added.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BatchOutcome {
+    pub ids: Vec<i64>,
+    pub failed: Vec<(String, String)>,
+}
+
 struct Inner {
     store: Store,
     settings: RwLock<Settings>,
@@ -198,6 +205,34 @@ impl Manager {
             self.resume(id).await?;
         }
         Ok(id)
+    }
+
+    /// Add each URL using `template` for everything except the URL and file name.
+    pub async fn add_many(&self, urls: Vec<String>, template: AddRequest) -> BatchOutcome {
+        let mut out = BatchOutcome::default();
+        for url in urls {
+            match self.add(AddRequest { url: url.clone(), file_name: None, ..template.clone() }).await {
+                Ok(id) => out.ids.push(id),
+                Err(e) => out.failed.push((url, e.to_string())),
+            }
+        }
+        out
+    }
+
+    /// Expand a `file[001-100].zip` style pattern and add every URL.
+    pub async fn add_pattern(&self, pattern: &str, template: AddRequest) -> Result<BatchOutcome> {
+        Ok(self.add_many(crate::batch::expand(pattern)?, template).await)
+    }
+
+    /// Add every URL of a text list (one per line, `#` comments).
+    pub async fn import_list(&self, text: &str, template: AddRequest) -> Result<BatchOutcome> {
+        Ok(self.add_many(crate::batch::parse_list(text), template).await)
+    }
+
+    /// All download URLs as an importable text list, oldest first.
+    pub async fn export_list(&self) -> Result<String> {
+        let urls: Vec<String> = self.0.store.list().await?.into_iter().map(|d| d.url).collect();
+        Ok(crate::batch::format_list(&urls))
     }
 
     /// Queue a paused or failed download. It starts when its queue has a free slot.

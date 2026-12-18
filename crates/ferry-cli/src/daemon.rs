@@ -1,5 +1,5 @@
 use ferry_core::{AddRequest, Event, Manager, Status};
-use ferry_ipc::{AddParams, DownloadInfo, EventMsg, Handler, Request, Response, ServerHandle, PROTOCOL_VERSION};
+use ferry_ipc::{AddParams, DownloadInfo, EventMsg, FailedAdd, Handler, Request, Response, ServerHandle, PROTOCOL_VERSION};
 use futures_util::future::BoxFuture;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -90,6 +90,9 @@ impl Handler for CoreHandler {
                             })
                             .collect(),
                     },
+                    Request::AddBatch { pattern, params } => many(m.add_pattern(&pattern, to_add(params)).await?),
+                    Request::Import { text, params } => many(m.import_list(&text, to_add(params)).await?),
+                    Request::Export => Response::Text { text: m.export_list().await? },
                     Request::Pause { id } => ok(m.pause(id).await)?,
                     Request::PauseAll => ok(m.pause_all().await)?,
                     Request::Resume { id } => ok(m.resume(id).await)?,
@@ -110,6 +113,13 @@ impl Handler for CoreHandler {
 
     fn subscribe(&self) -> broadcast::Receiver<EventMsg> {
         self.events.subscribe()
+    }
+}
+
+fn many(o: ferry_core::BatchOutcome) -> Response {
+    Response::AddedMany {
+        ids: o.ids,
+        failed: o.failed.into_iter().map(|(url, error)| FailedAdd { url, error }).collect(),
     }
 }
 

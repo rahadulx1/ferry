@@ -20,33 +20,25 @@ enum Cmd {
     Daemon,
     /// Add downloads and start them
     Add {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "pattern")]
         urls: Vec<String>,
-        /// Save into this folder instead of the category folder
-        #[arg(long)]
-        dir: Option<String>,
+        /// Batch pattern, e.g. `http://h/file[001-100].zip` or `img_[a-c].png`
+        #[arg(long, conflicts_with = "urls")]
+        pattern: Option<String>,
         /// Save under this file name (single URL only)
         #[arg(long)]
         name: Option<String>,
-        #[arg(long)]
-        connections: Option<u32>,
-        /// Speed limit for this download, e.g. 500K or 2M
-        #[arg(long)]
-        limit: Option<String>,
-        /// Verify after download, e.g. sha256:<hex>
-        #[arg(long)]
-        checksum: Option<String>,
-        #[arg(long)]
-        referrer: Option<String>,
-        #[arg(long)]
-        cookie: Option<String>,
-        /// Extra header, `Name: value` (repeatable)
-        #[arg(long = "header", short = 'H')]
-        headers: Vec<String>,
-        /// Add without starting ("download later")
-        #[arg(long)]
-        later: bool,
+        #[command(flatten)]
+        opts: AddOpts,
     },
+    /// Add every URL in a text file (one per line, `#` comments)
+    Import {
+        file: PathBuf,
+        #[command(flatten)]
+        opts: AddOpts,
+    },
+    /// Write all download URLs as a list (to FILE, or stdout)
+    Export { file: Option<PathBuf> },
     /// List downloads
     List {
         #[arg(long)]
@@ -75,6 +67,69 @@ enum Cmd {
     Status,
     /// Ask the running service to quit
     Stop,
+}
+
+#[derive(clap::Args, Clone)]
+struct AddOpts {
+    /// Save into this folder instead of the category folder
+    #[arg(long)]
+    dir: Option<String>,
+    #[arg(long)]
+    connections: Option<u32>,
+    /// Speed limit for this download, e.g. 500K or 2M
+    #[arg(long)]
+    limit: Option<String>,
+    /// Verify after download, e.g. sha256:<hex>
+    #[arg(long)]
+    checksum: Option<String>,
+    #[arg(long)]
+    referrer: Option<String>,
+    #[arg(long)]
+    cookie: Option<String>,
+    /// Extra header, `Name: value` (repeatable)
+    #[arg(long = "header", short = 'H')]
+    headers: Vec<String>,
+    /// Add without starting ("download later")
+    #[arg(long)]
+    later: bool,
+}
+
+impl AddOpts {
+    fn params(&self, url: String, name: Option<String>) -> Res<AddParams> {
+        let headers = self
+            .headers
+            .iter()
+            .map(|h| {
+                h.split_once(':')
+                    .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+                    .ok_or_else(|| format!("bad header {h:?}, expected `Name: value`"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // the daemon runs elsewhere: send an absolute path, not one relative to its cwd
+        let dir = self.dir.as_ref().map(|d| std::path::absolute(d).map(|p| p.to_string_lossy().into_owned())).transpose()?;
+        Ok(AddParams {
+            url,
+            referrer: self.referrer.clone(),
+            file_name: name,
+            dir,
+            connections: self.connections,
+            speed_limit: self.limit.as_deref().map(parse_rate).transpose()?,
+            checksum: self.checksum.clone(),
+            cookies: self.cookie.clone(),
+            headers,
+            start: !self.later,
+            ..Default::default()
+        })
+    }
+}
+
+fn report_many(r: Response) {
+    if let Response::AddedMany { ids, failed } = r {
+        println!("added {} download(s)", ids.len());
+        for f in failed {
+            eprintln!("failed: {}: {}", f.url, f.error);
+        }
+    }
 }
 
 fn data_dir(c: &Cli) -> PathBuf {
@@ -114,40 +169,36 @@ async fn run(cli: Cli) -> Res<()> {
             }
             // downloads in flight keep their segment state and resume on next start
         }
-        Cmd::Add { urls, dir: save_dir, name, connections, limit, checksum, referrer, cookie, headers, later } => {
+        Cmd::Add { urls, pattern, name, opts } => {
+            if let Some(pattern) = pattern {
+                if name.is_some() {
+                    return Err("--name does not work with --pattern".into());
+                }
+                let params = opts.params(String::new(), None)?;
+                report_many(connect(&dir).await?.request(&Request::AddBatch { pattern, params }).await?);
+                return Ok(());
+            }
             if name.is_some() && urls.len() > 1 {
                 return Err("--name works with a single URL".into());
             }
-            let speed_limit = limit.as_deref().map(parse_rate).transpose()?;
-            let headers = headers
-                .iter()
-                .map(|h| {
-                    h.split_once(':')
-                        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
-                        .ok_or_else(|| format!("bad header {h:?}, expected `Name: value`"))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            // the daemon runs elsewhere: send an absolute path, not one relative to its cwd
-            let save_dir = save_dir.map(|d| std::path::absolute(&d).map(|p| p.to_string_lossy().into_owned())).transpose()?;
             let mut c = connect(&dir).await?;
             for url in urls {
-                let r = c
-                    .request(&Request::Add(AddParams {
-                        url,
-                        referrer: referrer.clone(),
-                        file_name: name.clone(),
-                        dir: save_dir.clone(),
-                        connections,
-                        speed_limit,
-                        checksum: checksum.clone(),
-                        cookies: cookie.clone(),
-                        headers: headers.clone(),
-                        start: !later,
-                        ..Default::default()
-                    }))
-                    .await?;
+                let r = c.request(&Request::Add(opts.params(url, name.clone())?)).await?;
                 if let Response::Added { id } = r {
                     println!("added #{id}");
+                }
+            }
+        }
+        Cmd::Import { file, opts } => {
+            let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let params = opts.params(String::new(), None)?;
+            report_many(connect(&dir).await?.request(&Request::Import { text, params }).await?);
+        }
+        Cmd::Export { file } => {
+            if let Response::Text { text } = connect(&dir).await?.request(&Request::Export).await? {
+                match file {
+                    Some(f) => std::fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()))?,
+                    None => print!("{text}"),
                 }
             }
         }
