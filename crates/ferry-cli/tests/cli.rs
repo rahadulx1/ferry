@@ -215,7 +215,9 @@ async fn relative_dir_is_resolved_against_the_cli_working_directory() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v = wait_status(&dir, 1, "completed").await;
     let saved = v["save_path"].as_str().unwrap().to_owned();
-    assert!(saved.starts_with(cwd.canonicalize().unwrap().to_str().unwrap()), "{saved}");
+    let canon = cwd.canonicalize().unwrap();
+    let want = canon.to_str().unwrap().trim_start_matches(r"\\?\"); // Windows verbatim prefix
+    assert!(saved.starts_with(want), "{saved} vs {want}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
