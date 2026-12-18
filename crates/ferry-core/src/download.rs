@@ -1,3 +1,7 @@
+use crate::checksum::Checksum;
+use crate::hosts::{host_of, HostLimits};
+use crate::limiter::Limiter;
+use crate::net::NetOptions;
 use crate::probe::{probe, ProbeInfo};
 use crate::segment::{plan, steal, Segment, SegmentState};
 use crate::{Error, Result};
@@ -31,6 +35,15 @@ pub struct DownloadOptions {
     /// How often segment state is persisted (default 2s).
     pub save_interval: Duration,
     pub client: Option<Client>,
+    pub net: NetOptions,
+    /// Shared (global) speed limiter.
+    pub global_limiter: Option<Arc<Limiter>>,
+    /// Per-download speed limit in bytes/sec (0 or None = unlimited).
+    pub speed_limit: Option<u64>,
+    /// Shared per-host connection cap.
+    pub hosts: Option<Arc<HostLimits>>,
+    /// Verify before the final rename; the file is deleted on mismatch.
+    pub checksum: Option<Checksum>,
     /// Set to true to pause: state is saved and `Error::Cancelled` returned.
     pub cancel: Arc<AtomicBool>,
     pub on_progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
@@ -45,6 +58,11 @@ impl Default for DownloadOptions {
             min_split: 256 * 1024,
             save_interval: Duration::from_secs(2),
             client: None,
+            net: NetOptions::default(),
+            global_limiter: None,
+            speed_limit: None,
+            hosts: None,
+            checksum: None,
             cancel: Arc::new(AtomicBool::new(false)),
             on_progress: None,
         }
@@ -68,6 +86,8 @@ struct Shared {
     pending: Mutex<Vec<SegmentState>>,
     active: Mutex<Vec<Arc<Segment>>>,
     done_bytes: AtomicU64,
+    host: String,
+    local_limiter: Option<Limiter>,
 }
 
 fn sidecar(dest: &Path, ext: &str) -> PathBuf {
@@ -148,14 +168,24 @@ impl Shared {
     }
 
     async fn stream_range(&self, seg: &Arc<Segment>, pos: u64, end: u64) -> Result<()> {
+        let _permit = match &self.opts.hosts {
+            Some(h) => Some(h.acquire(&self.host).await),
+            None => None,
+        };
         let resp = self
-            .client
-            .get(&self.url)
-            .header(header::RANGE, format!("bytes={}-{}", pos, end - 1))
+            .opts
+            .net
+            .apply(self.client.get(&self.url).header(header::RANGE, format!("bytes={}-{}", pos, end - 1)))
             .send()
             .await?;
         if resp.status().as_u16() != 206 {
-            return Err(Error::Status(resp.status().as_u16()));
+            let code = resp.status().as_u16();
+            if matches!(code, 429 | 503) {
+                if let Some(h) = &self.opts.hosts {
+                    h.reduce(&self.host); // back off: fewer connections to this server
+                }
+            }
+            return Err(Error::Status(code));
         }
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
@@ -169,6 +199,12 @@ impl Shared {
                 return Ok(());
             }
             let n = (chunk.len() as u64).min(e - p) as usize;
+            if let Some(l) = &self.opts.global_limiter {
+                l.acquire(n as u64).await;
+            }
+            if let Some(l) = &self.local_limiter {
+                l.acquire(n as u64).await;
+            }
             write_at(&self.file, &chunk[..n], p)?;
             seg.pos.store(p + n as u64, Ordering::SeqCst);
             self.done_bytes.fetch_add(n as u64, Ordering::SeqCst);
@@ -201,9 +237,9 @@ fn save_state(path: &Path, s: &SavedState) -> Result<()> {
 pub async fn download(url: &str, dest: &Path, opts: DownloadOptions) -> Result<PathBuf> {
     let client = match &opts.client {
         Some(c) => c.clone(),
-        None => Client::builder().build()?,
+        None => opts.net.build_client()?,
     };
-    let info = probe(&client, url).await?;
+    let info = probe(&client, url, &opts.net).await?;
     let part = sidecar(dest, ".ferry");
     let state_path = sidecar(dest, ".ferry.json");
 
@@ -240,6 +276,9 @@ async fn ranged(
         }
         None => plan(size, opts.connections),
     };
+    if !part.exists() {
+        ensure_space(dest, size)?;
+    }
     let file = OpenOptions::new().create(true).truncate(false).write(true).open(part)?;
     file.set_len(size)?;
 
@@ -251,6 +290,8 @@ async fn ranged(
         pending: Mutex::new(segments.into_iter().filter(|s| s.pos < s.end).collect()),
         active: Mutex::new(vec![]),
         done_bytes: AtomicU64::new(size - remaining),
+        host: host_of(url),
+        local_limiter: opts.speed_limit.filter(|r| *r > 0).map(Limiter::new),
         opts: opts.clone(),
     });
     let persist = |sh: &Shared| {
@@ -309,7 +350,7 @@ async fn ranged(
         return Err(e);
     }
     shared.file.sync_all()?;
-    std::fs::rename(part, dest)?;
+    finish_file(part, dest, &opts)?;
     let _ = std::fs::remove_file(state_path);
     Ok(dest.to_owned())
 }
@@ -321,7 +362,7 @@ async fn single(
     client: Client,
     opts: &DownloadOptions,
 ) -> Result<PathBuf> {
-    let resp = client.get(url).send().await?;
+    let resp = opts.net.apply(client.get(url)).send().await?;
     if !resp.status().is_success() {
         return Err(Error::Status(resp.status().as_u16()));
     }
@@ -329,12 +370,19 @@ async fn single(
     let file = File::create(part)?;
     let mut stream = resp.bytes_stream();
     let mut off = 0u64;
+    let mut local: Option<Limiter> = None;
     while let Some(chunk) = stream.next().await {
         if opts.cancel.load(Ordering::SeqCst) {
             let _ = std::fs::remove_file(part); // no resume without range support
             return Err(Error::Cancelled);
         }
         let chunk = chunk?;
+        if let Some(l) = &opts.global_limiter {
+            l.acquire(chunk.len() as u64).await;
+        }
+        if let Some(r) = opts.speed_limit.filter(|r| *r > 0) {
+            local.get_or_insert_with(|| Limiter::new(r)).acquire(chunk.len() as u64).await;
+        }
         write_at(&file, &chunk, off)?;
         off += chunk.len() as u64;
         if let Some(cb) = &opts.on_progress {
@@ -342,6 +390,28 @@ async fn single(
         }
     }
     file.sync_all()?;
-    std::fs::rename(part, dest)?;
+    finish_file(part, dest, opts)?;
     Ok(dest.to_owned())
+}
+
+fn finish_file(part: &Path, dest: &Path, opts: &DownloadOptions) -> Result<()> {
+    if let Some(c) = &opts.checksum {
+        if let Err(e) = c.verify(part) {
+            let _ = std::fs::remove_file(part);
+            return Err(e);
+        }
+    }
+    std::fs::rename(part, dest)?;
+    Ok(())
+}
+
+/// Fail early if the destination volume cannot hold `need` more bytes.
+pub fn ensure_space(dest: &Path, need: u64) -> Result<()> {
+    let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if let Ok(available) = fs4::available_space(dir) {
+        if available < need {
+            return Err(Error::DiskFull { need, available });
+        }
+    }
+    Ok(())
 }

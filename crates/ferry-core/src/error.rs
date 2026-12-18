@@ -10,6 +10,12 @@ pub enum Error {
     Status(u16),
     #[error("remote file changed since the download started")]
     Changed,
+    #[error("checksum mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
+    #[error("not enough disk space: need {need} bytes, {available} available")]
+    DiskFull { need: u64, available: u64 },
+    #[error("invalid option: {0}")]
+    Invalid(String),
     #[error("download cancelled")]
     Cancelled,
     #[error("segment failed after {0} retries")]
