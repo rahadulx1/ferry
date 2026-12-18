@@ -21,7 +21,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets
 
   extension:
-    if: ${{ hashFiles('extension/package.json') != '' }}
     runs-on: ubuntu-22.04
     defaults:
       run:
@@ -39,7 +38,6 @@ jobs:
       - run: npm run build
 
   app-ui:
-    if: ${{ hashFiles('app/package.json') != '' }}
     runs-on: ubuntu-22.04
     defaults:
       run:

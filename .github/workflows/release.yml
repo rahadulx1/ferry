@@ -77,7 +77,6 @@ jobs:
   # here and attach them to the release, then publish from the stores' dashboards.
   extension:
     needs: test
-    if: ${{ hashFiles('extension/package.json') != '' }}
     permissions:
       contents: write
     runs-on: ubuntu-22.04
