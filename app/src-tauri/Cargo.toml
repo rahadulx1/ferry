@@ -1,0 +1,30 @@
+[package]
+name = "ferry-app"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+# Standalone project: not a member of the root workspace.
+[workspace]
+
+[lib]
+name = "ferry_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-shell = "2"
+tauri-plugin-deep-link = "2"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+tauri-plugin-autostart = "2"
+tokio = { version = "1", features = ["sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ferry-core = { path = "../../crates/ferry-core" }
+ferry-ipc = { path = "../../crates/ferry-ipc" }
+ferry-cli = { path = "../../crates/ferry-cli" }
