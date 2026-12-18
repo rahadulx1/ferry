@@ -1,0 +1,99 @@
+name: Release
+# Push a tag like v1.2.0. Each OS builds its own installer; tauri-action uploads them and
+# latest.json (read by the in-app updater) to a draft GitHub Release.
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+
+  build:
+    needs: test
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            args: '--bundles nsis,msi'
+          - os: macos-latest
+            args: '--target universal-apple-darwin --bundles dmg,app'
+          - os: ubuntu-22.04
+            args: '--bundles deb,appimage'
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - name: Linux build dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - name: Build sidecar binaries (ferry-host, ferry CLI)
+        run: cargo build --release -p ferry-host -p ferry-cli
+      - run: npm ci
+        working-directory: app
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # updater signature (always required for latest.json)
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # macOS: Developer ID signing + notarization
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          projectPath: app
+          tagName: v__VERSION__
+          releaseName: 'Ferry v__VERSION__'
+          releaseDraft: true
+          uploadUpdaterJson: true
+          args: ${{ matrix.args }}
+
+  # Extension store uploads need store credentials and a human review step; build the zips
+  # here and attach them to the release, then publish from the stores' dashboards.
+  extension:
+    needs: test
+    if: ${{ hashFiles('extension/package.json') != '' }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci && npm test && npm run build
+      - run: cd dist/chromium && zip -r ../../ferry-chromium.zip . && cd ../firefox && zip -r ../../ferry-firefox.zip .
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: |
+            extension/ferry-chromium.zip
+            extension/ferry-firefox.zip

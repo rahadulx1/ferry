@@ -1,0 +1,45 @@
+#!/bin/sh
+# Debian postinst: register the native messaging host so browsers can reach Ferry.
+# Manifests go in the system-wide locations, so every user on the machine is covered.
+set -e
+
+HOST=/usr/bin/ferry-host
+NAME=app.ferry.host
+
+write_chromium() {
+    dir="$1"
+    mkdir -p "$dir"
+    cat > "$dir/$NAME.json" <<JSON
+{
+  "name": "$NAME",
+  "description": "Ferry Download Manager",
+  "path": "$HOST",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://${FERRY_CHROME_EXTENSION_ID:-__CHROME_EXTENSION_ID__}/"]
+}
+JSON
+}
+
+write_firefox() {
+    dir="$1"
+    mkdir -p "$dir"
+    cat > "$dir/$NAME.json" <<JSON
+{
+  "name": "$NAME",
+  "description": "Ferry Download Manager",
+  "path": "$HOST",
+  "type": "stdio",
+  "allowed_extensions": ["${FERRY_FIREFOX_EXTENSION_ID:-ferry@ferry.app}"]
+}
+JSON
+}
+
+case "$1" in
+    configure)
+        write_chromium /etc/opt/chrome/native-messaging-hosts
+        write_chromium /etc/chromium/native-messaging-hosts
+        write_chromium /etc/opt/edge/native-messaging-hosts
+        write_firefox  /usr/lib/mozilla/native-messaging-hosts
+        ;;
+esac
+exit 0

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Debian postrm: remove the native messaging manifests on remove/purge.
+set -e
+NAME=app.ferry.host
+case "$1" in
+    remove|purge)
+        rm -f /etc/opt/chrome/native-messaging-hosts/$NAME.json \
+              /etc/chromium/native-messaging-hosts/$NAME.json \
+              /etc/opt/edge/native-messaging-hosts/$NAME.json \
+              /usr/lib/mozilla/native-messaging-hosts/$NAME.json
+        ;;
+esac
+exit 0
