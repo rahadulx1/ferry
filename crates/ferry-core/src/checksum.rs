@@ -31,6 +31,27 @@ impl Checksum {
         Ok(Self { algo, hex: h.trim().to_ascii_lowercase() })
     }
 
+    /// Read a `.sha256` sidecar: a bare 64-digit hash, or `sha256sum` lines (`<hash>  <name>`).
+    /// With several lines, the one naming `file_name` is used.
+    pub fn from_sidecar_text(text: &str, file_name: &str) -> Option<Self> {
+        let valid = |h: &str| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit());
+        let mk = |h: &str| Some(Self { algo: Algo::Sha256, hex: h.to_ascii_lowercase() });
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        for l in &lines {
+            let mut it = l.splitn(2, char::is_whitespace);
+            let (hash, rest) = (it.next()?, it.next().map(|r| r.trim().trim_start_matches('*')));
+            if !valid(hash) {
+                continue;
+            }
+            match rest {
+                None if lines.len() == 1 => return mk(hash),
+                Some(name) if name == file_name || name.rsplit('/').next() == Some(file_name) => return mk(hash),
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub fn compute(algo: Algo, path: &Path) -> Result<String> {
         fn run<D: Digest>(path: &Path) -> Result<String> {
             let mut f = std::fs::File::open(path)?;

@@ -3,15 +3,17 @@
 use crate::category::classify;
 use crate::checksum::Checksum;
 use crate::download::{download, DownloadOptions, Progress};
+use crate::external::{AddExternal, ExternalJob, ExternalProgress, ExternalRunner};
 use crate::hosts::HostLimits;
 use crate::limiter::Limiter;
 use crate::net::NetOptions;
 use crate::probe::probe;
+use crate::scheduler::{AfterFinish, Clock, NoActions, PostActions, Schedule, SystemClock};
 use crate::settings::Settings;
 use crate::store::{DownloadRow, RunOpts, SavedHeaders, Status, Store};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -47,6 +49,13 @@ pub struct AddRequest {
     pub start: bool,
 }
 
+/// Result of adding many URLs at once: ids in order, plus the URLs that could not be added.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BatchOutcome {
+    pub ids: Vec<i64>,
+    pub failed: Vec<(String, String)>,
+}
+
 struct Inner {
     store: Store,
     settings: RwLock<Settings>,
@@ -55,6 +64,11 @@ struct Inner {
     running: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     live: Mutex<HashMap<i64, (u64, Option<u64>, u64)>>,
     add_lock: tokio::sync::Mutex<()>,
+    runners: RwLock<HashMap<String, Arc<dyn ExternalRunner>>>,
+    clock: RwLock<Arc<dyn Clock>>,
+    actions: RwLock<Arc<dyn PostActions>>,
+    /// Downloads the scheduler stopped at a queue's stop time: they go back to `Queued`, not `Paused`.
+    sched_stopped: Mutex<HashSet<i64>>,
     sched: tokio::sync::Mutex<()>,
     events: broadcast::Sender<Event>,
     backoff_base: Duration,
@@ -87,6 +101,25 @@ async fn unique_path(store: &Store, dir: &Path, name: &str) -> Result<PathBuf> {
     unreachable!()
 }
 
+/// `<url>.sha256` next to the file, if the server has one we can read.
+/// Best effort: any failure just means "no checksum".
+async fn sibling_checksum(client: &reqwest::Client, net: &NetOptions, url: &str, file_name: &str) -> Option<String> {
+    let mut u = url::Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+    u.set_path(&format!("{}.sha256", u.path()));
+    u.set_query(None);
+    u.set_fragment(None);
+    let resp = tokio::time::timeout(Duration::from_secs(5), net.send(client.get(u))).await.ok()?.ok()?;
+    if !resp.status().is_success() || resp.content_length().is_some_and(|n| n > 64 * 1024) {
+        return None;
+    }
+    let bytes = tokio::time::timeout(Duration::from_secs(5), resp.bytes()).await.ok()?.ok()?;
+    if bytes.len() > 64 * 1024 {
+        return None;
+    }
+    let c = Checksum::from_sidecar_text(&String::from_utf8_lossy(&bytes), file_name)?;
+    Some(format!("sha256:{}", c.hex))
+}
+
 impl Manager {
     /// Open (or create) the app-data directory: `ferry.db` and `settings.toml`.
     /// Downloads interrupted by a crash or reboot are re-queued and resumed.
@@ -113,6 +146,10 @@ impl Manager {
             running: Default::default(),
             live: Default::default(),
             add_lock: tokio::sync::Mutex::new(()),
+            runners: Default::default(),
+            clock: RwLock::new(Arc::new(SystemClock)),
+            actions: RwLock::new(Arc::new(NoActions)),
+            sched_stopped: Default::default(),
             sched: tokio::sync::Mutex::new(()),
             events: tx,
             backoff_base: Duration::from_secs(1),
@@ -135,6 +172,58 @@ impl Manager {
         self.0.settings.write().unwrap().speed_limit = bps;
         self.0.limiter.set_rate(bps);
     }
+    /// Replace the clock queue schedules are checked against (tests inject a fake).
+    pub fn set_clock(&self, c: Arc<dyn Clock>) {
+        *self.0.clock.write().unwrap() = c;
+    }
+    /// Install the handler for after-finish actions (exit, sleep, shutdown, command).
+    pub fn set_post_actions(&self, a: Arc<dyn PostActions>) {
+        *self.0.actions.write().unwrap() = a;
+    }
+
+    /// May this queue run right now? A missing or unparsable schedule never blocks it.
+    fn queue_open(&self, q: &crate::store::Queue) -> bool {
+        let Some(json) = &q.schedule else { return true };
+        match Schedule::parse(json) {
+            Ok(s) => s.is_active(self.0.clock.read().unwrap().now()),
+            Err(e) => {
+                tracing::warn!(queue = q.id, "ignoring invalid schedule: {e}");
+                true
+            }
+        }
+    }
+
+    /// Enforce queue schedules: stop running downloads of queues whose window has closed
+    /// (they wait as `Queued`) and start the ones whose window has opened. Call it about
+    /// every 30 seconds; `spawn_scheduler` does that.
+    pub async fn schedule_tick(&self) -> Result<()> {
+        for q in self.0.store.queues().await? {
+            if self.queue_open(&q) {
+                continue;
+            }
+            for d in self.0.store.list().await?.into_iter().filter(|d| d.queue_id == q.id) {
+                let flag = self.0.running.lock().unwrap().get(&d.id).cloned();
+                if let Some(f) = flag {
+                    self.0.sched_stopped.lock().unwrap().insert(d.id);
+                    f.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        self.kick().await
+    }
+
+    pub fn spawn_scheduler(&self, every: Duration) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                if let Err(e) = this.schedule_tick().await {
+                    tracing::warn!("scheduler tick failed: {e}");
+                }
+            }
+        })
+    }
+
     fn emit(&self, e: Event) {
         let _ = self.0.events.send(e);
     }
@@ -148,6 +237,7 @@ impl Manager {
             cookies: req.cookies.clone(),
             basic_auth: req.basic_auth.clone(),
             proxy: settings.proxy.clone(),
+            ..Default::default()
         };
         if let Some(c) = &req.checksum {
             Checksum::parse(c)?; // reject a malformed checksum now, not after the download
@@ -157,6 +247,10 @@ impl Manager {
             .await
             .map_err(|_| Error::Timeout("probing the address"))??;
         let file_name = sanitize(&req.file_name.clone().unwrap_or(info.file_name.clone()));
+        let mut req = req;
+        if req.checksum.is_none() && settings.auto_checksum {
+            req.checksum = sibling_checksum(&client, &net, &req.url, &info.file_name).await;
+        }
         let cats = self.0.store.categories().await?;
         let cat = classify(&cats, &file_name);
         let dir = req
@@ -200,6 +294,92 @@ impl Manager {
         Ok(id)
     }
 
+    /// Register the runner for an external download kind (e.g. `youtube`).
+    pub fn register_runner(&self, kind: &str, r: Arc<dyn ExternalRunner>) {
+        self.0.runners.write().unwrap().insert(kind.to_owned(), r);
+    }
+
+    /// Add a download that an external runner performs (no probe, no segments).
+    pub async fn add_external(&self, req: AddExternal) -> Result<i64> {
+        let settings = self.settings();
+        let file_name = sanitize(&req.file_name);
+        let cats = self.0.store.categories().await?;
+        let cat = classify(&cats, &file_name);
+        let dir = req.dir.clone().or_else(|| cat.map(|c| PathBuf::from(&c.folder))).unwrap_or(settings.download_dir.clone());
+        std::fs::create_dir_all(&dir)?;
+        let _serialize = self.0.add_lock.lock().await;
+        let path = unique_path(&self.0.store, &dir, &file_name).await?;
+        let final_name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let id = self
+            .0
+            .store
+            .add_download(&req.url, None, &final_name, &path.to_string_lossy(), None, cat.map(|c| c.id), req.queue_id.unwrap_or(1), None, None)
+            .await?;
+        self.0.store.set_kind(id, &req.kind, req.opts.as_deref()).await?;
+        drop(_serialize);
+        self.emit(Event::Added { id });
+        if req.start {
+            self.resume(id).await?;
+        }
+        Ok(id)
+    }
+
+    async fn run_external(&self, id: i64, kind: &str, opts: Option<String>, cancel: Arc<AtomicBool>) -> Result<()> {
+        let runner = self.0.runners.read().unwrap().get(kind).cloned();
+        let runner = runner.ok_or_else(|| Error::External(format!("no downloader registered for {kind:?} downloads")))?;
+        let d = self.0.store.get(id).await?;
+        let dir = Path::new(&d.save_path).parent().map(Path::to_path_buf).unwrap_or_default();
+        let me = self.clone();
+        let progress = Arc::new(move |p: ExternalProgress| {
+            me.0.live.lock().unwrap().insert(id, (p.downloaded, p.total, p.speed_bps));
+            me.emit(Event::Progress { id, downloaded: p.downloaded, total: p.total, speed_bps: p.speed_bps });
+        });
+        let file = runner.run(ExternalJob { id, url: d.url.clone(), dir, opts, cancel, progress }).await?;
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(d.file_name);
+        self.0.store.set_file(id, &name, &file.to_string_lossy()).await?;
+        let size = std::fs::metadata(&file).map(|m| m.len()).ok();
+        self.0.store.set_progress(id, size.unwrap_or(0), size).await?;
+        self.0.live.lock().unwrap().remove(&id);
+        Ok(())
+    }
+
+    /// Crawl a start page and list the files it links to (a preview: nothing is added).
+    /// Add the ones you want with `add_many`.
+    pub async fn grab(&self, start: &str, mut opts: crate::grabber::GrabOptions) -> Result<crate::grabber::GrabResult> {
+        let s = self.settings();
+        opts.net.proxy = opts.net.proxy.or(s.proxy);
+        opts.net.user_agent = opts.net.user_agent.or(s.user_agent);
+        crate::grabber::grab(start, &opts).await
+    }
+
+    /// Add each URL using `template` for everything except the URL and file name.
+    pub async fn add_many(&self, urls: Vec<String>, template: AddRequest) -> BatchOutcome {
+        let mut out = BatchOutcome::default();
+        for url in urls {
+            match self.add(AddRequest { url: url.clone(), file_name: None, ..template.clone() }).await {
+                Ok(id) => out.ids.push(id),
+                Err(e) => out.failed.push((url, e.to_string())),
+            }
+        }
+        out
+    }
+
+    /// Expand a `file[001-100].zip` style pattern and add every URL.
+    pub async fn add_pattern(&self, pattern: &str, template: AddRequest) -> Result<BatchOutcome> {
+        Ok(self.add_many(crate::batch::expand(pattern)?, template).await)
+    }
+
+    /// Add every URL of a text list (one per line, `#` comments).
+    pub async fn import_list(&self, text: &str, template: AddRequest) -> Result<BatchOutcome> {
+        Ok(self.add_many(crate::batch::parse_list(text), template).await)
+    }
+
+    /// All download URLs as an importable text list, oldest first.
+    pub async fn export_list(&self) -> Result<String> {
+        let urls: Vec<String> = self.0.store.list().await?.into_iter().map(|d| d.url).collect();
+        Ok(crate::batch::format_list(&urls))
+    }
+
     /// Queue a paused or failed download. It starts when its queue has a free slot.
     pub async fn resume(&self, id: i64) -> Result<()> {
         let d = self.0.store.get(id).await?;
@@ -213,7 +393,10 @@ impl Manager {
     pub async fn pause(&self, id: i64) -> Result<()> {
         let flag = self.0.running.lock().unwrap().get(&id).cloned();
         match flag {
-            Some(f) => f.store(true, Ordering::SeqCst), // the task records Paused
+            Some(f) => {
+                self.0.sched_stopped.lock().unwrap().remove(&id); // the user's pause wins over the scheduler's
+                f.store(true, Ordering::SeqCst) // the task records Paused
+            }
             None => {
                 let d = self.0.store.get(id).await?;
                 if d.status == Status::Queued {
@@ -300,6 +483,9 @@ impl Manager {
     async fn kick_inner(&self) -> Result<()> {
         let _guard = self.0.sched.lock().await;
         for q in self.0.store.queues().await? {
+            if !self.queue_open(&q) {
+                continue;
+            }
             let rows: Vec<_> = self.0.store.list().await?.into_iter().filter(|d| d.queue_id == q.id).collect();
             let mut running = rows.iter().filter(|d| d.status == Status::Downloading).count() as u32;
             for d in rows.iter().filter(|d| d.status == Status::Queued) {
@@ -322,6 +508,7 @@ impl Manager {
         let result = self.run_inner(id, cancel).await;
         let (status, err) = match &result {
             Ok(()) => (Status::Completed, None),
+            Err(Error::Cancelled) if self.0.sched_stopped.lock().unwrap().remove(&id) => (Status::Queued, None),
             Err(Error::Cancelled) => (Status::Paused, None),
             Err(e) => (Status::Failed, Some(e.to_string())),
         };
@@ -351,13 +538,22 @@ impl Manager {
         if !busy {
             if let Ok(qs) = self.0.store.queues().await {
                 if let Some(q) = qs.into_iter().find(|q| q.id == d.queue_id) {
+                    let action = AfterFinish::parse(&q.after_finish);
                     self.emit(Event::QueueFinished { queue_id: q.id, after_finish: q.after_finish });
+                    if action != AfterFinish::None {
+                        let actions = self.0.actions.read().unwrap().clone();
+                        actions.perform(&action);
+                    }
                 }
             }
         }
     }
 
     async fn run_inner(&self, id: i64, cancel: Arc<AtomicBool>) -> Result<()> {
+        let (kind, kind_opts) = self.0.store.kind(id).await?;
+        if kind != "http" {
+            return self.run_external(id, &kind, kind_opts, cancel).await;
+        }
         let d = self.0.store.get(id).await?;
         let saved = self.0.store.headers(id).await?;
         let ro = self.0.store.run_opts(id).await?;
@@ -374,6 +570,7 @@ impl Manager {
                 cookies: saved.cookies,
                 basic_auth: None, // site logins: the password lookup lives in the app layer (OS keychain)
                 proxy: s.proxy,
+                ..Default::default()
             },
             global_limiter: Some(self.0.limiter.clone()),
             speed_limit: ro.speed_limit,

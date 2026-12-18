@@ -4,8 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# System clipboard access for the clipboard monitor (needs a display on Linux)
+clipboard = ["dep:arboard"]
+
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs"] }
+arboard = { version = "3", optional = true, default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "net", "io-util"] }
+suppaftp = { version = "13", features = ["tokio"] }
+url = "2"
+scraper = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "cookies", "stream"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -17,6 +25,7 @@ md-5 = "0.10"
 base64 = "0.22"
 fs4 = "0.13"
 tracing = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 toml = "0.8"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] }
 

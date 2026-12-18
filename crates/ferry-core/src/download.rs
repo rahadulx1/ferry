@@ -197,8 +197,7 @@ impl Shared {
         let resp = self
             .opts
             .net
-            .apply(self.client.get(&self.url).header(header::RANGE, format!("bytes={}-{}", pos, end - 1)))
-            .send()
+            .send(self.client.get(&self.url).header(header::RANGE, format!("bytes={}-{}", pos, end - 1)))
             .await?;
         if resp.status().as_u16() == 200 {
             return Err(Error::RangeIgnored);
@@ -275,6 +274,12 @@ fn save_state(path: &Path, s: &SavedState) -> Result<()> {
 /// Download `url` to `dest`. Uses `<dest>.ferry` (data) and `<dest>.ferry.json`
 /// (segment state) while in progress; both are removed on success.
 pub async fn download(url: &str, dest: &Path, opts: DownloadOptions) -> Result<PathBuf> {
+    if crate::ftp::is_ftp(url) {
+        return crate::ftp::download(url, dest, &opts).await;
+    }
+    if crate::ftp::is_ftps(url) {
+        return Err(crate::ftp::unsupported_ftps());
+    }
     let client = match &opts.client {
         Some(c) => c.clone(),
         None => opts.net.build_client()?,
@@ -422,7 +427,7 @@ async fn single(
     client: Client,
     opts: &DownloadOptions,
 ) -> Result<PathBuf> {
-    let resp = opts.net.apply(client.get(url)).send().await?;
+    let resp = opts.net.send(client.get(url)).await?;
     if !resp.status().is_success() {
         return Err(Error::Status(resp.status().as_u16()));
     }

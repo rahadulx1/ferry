@@ -228,3 +228,114 @@ async fn checksum_and_limits_survive_a_restart() {
     m2.resume(id).await.unwrap();
     wait_for(&m2, id, Status::Failed).await; // the bad checksum is still enforced
 }
+
+#[tokio::test]
+async fn pattern_adds_every_expanded_url_in_order() {
+    let (url, _s) = start(8 * 1024, true, 0).await;
+    let dir = tempdir();
+    let m = mgr(&dir).await;
+    let out = m.add_pattern(&format!("{url}?n=[01-03]"), AddRequest { start: true, ..Default::default() }).await.unwrap();
+    assert_eq!(out.ids.len(), 3);
+    assert!(out.failed.is_empty());
+    for id in &out.ids {
+        wait_for(&m, *id, Status::Completed).await;
+    }
+    let urls: Vec<_> = futures_util::future::join_all(out.ids.iter().map(|i| m.store().get(*i))).await.into_iter().map(|r| r.unwrap().url).collect();
+    assert!(urls[0].ends_with("?n=01") && urls[2].ends_with("?n=03"));
+}
+
+#[tokio::test]
+async fn import_reports_failures_and_export_round_trips() {
+    let (url, _s) = start(4 * 1024, true, 0).await;
+    let dir = tempdir();
+    let m = mgr(&dir).await;
+    let text = format!("# list\n{url}?a=1\nhttp://127.0.0.1:1/nope\n\n{url}?a=2\n");
+    let out = m.import_list(&text, AddRequest::default()).await.unwrap();
+    assert_eq!(out.ids.len(), 2);
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(out.failed[0].0, "http://127.0.0.1:1/nope");
+    let exported = m.export_list().await.unwrap();
+    assert_eq!(ferry_core::batch::parse_list(&exported), vec![format!("{url}?a=1"), format!("{url}?a=2")]);
+}
+
+use ferry_core::scheduler::{AfterFinish, FakeClock, LocalTime, RecordingActions, Weekday};
+
+fn at(h: u16) -> LocalTime {
+    LocalTime { weekday: Weekday::Mon, minutes: h * 60 }
+}
+
+async fn set_schedule(m: &Manager, json: Option<&str>, after: &str) {
+    let mut q = m.store().queues().await.unwrap().remove(0);
+    q.schedule = json.map(str::to_owned);
+    q.after_finish = after.into();
+    m.store().update_queue(&q).await.unwrap();
+}
+
+#[tokio::test]
+async fn queue_outside_its_window_does_not_start_then_starts_when_it_opens() {
+    let (url, _s) = start(20 * 1024, true, 0).await;
+    let m = mgr(&tempdir()).await;
+    let clock = FakeClock::new(at(8));
+    m.set_clock(clock.clone());
+    set_schedule(&m, Some(r#"{"start":"22:00","stop":"23:00"}"#), "none").await;
+    let id = m.add(AddRequest { file_name: Some("s.bin".into()), ..req(&url) }).await.unwrap();
+    m.schedule_tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(m.store().get(id).await.unwrap().status, Status::Queued);
+    clock.set(at(22));
+    m.schedule_tick().await.unwrap();
+    wait_for(&m, id, Status::Completed).await;
+}
+
+#[tokio::test]
+async fn running_download_stops_at_stop_time_and_resumes_next_window() {
+    let (url, srv) = start(400 * 1024, true, 40).await;
+    let m = mgr(&tempdir()).await;
+    let clock = FakeClock::new(at(22));
+    m.set_clock(clock.clone());
+    set_schedule(&m, Some(r#"{"start":"22:00","stop":"23:00"}"#), "none").await;
+    let id = m.add(AddRequest { file_name: Some("s.bin".into()), ..req(&url) }).await.unwrap();
+    wait_for(&m, id, Status::Downloading).await;
+    clock.set(at(23));
+    m.schedule_tick().await.unwrap();
+    wait_for(&m, id, Status::Queued).await; // waiting for the next window, not paused
+    clock.set(at(22));
+    m.schedule_tick().await.unwrap();
+    wait_for(&m, id, Status::Completed).await;
+    let d = m.store().get(id).await.unwrap();
+    assert!(std::fs::read(&d.save_path).unwrap() == srv.body);
+}
+
+#[tokio::test]
+async fn user_pause_is_not_overridden_by_the_scheduler() {
+    let (url, _s) = start(400 * 1024, true, 40).await;
+    let m = mgr(&tempdir()).await;
+    let clock = FakeClock::new(at(22));
+    m.set_clock(clock.clone());
+    set_schedule(&m, Some(r#"{"start":"22:00","stop":"23:00"}"#), "none").await;
+    let id = m.add(AddRequest { file_name: Some("s.bin".into()), ..req(&url) }).await.unwrap();
+    wait_for(&m, id, Status::Downloading).await;
+    m.pause(id).await.unwrap();
+    wait_for(&m, id, Status::Paused).await;
+    m.schedule_tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(m.store().get(id).await.unwrap().status, Status::Paused);
+}
+
+#[tokio::test]
+async fn after_finish_action_runs_once_through_the_injected_handler() {
+    let (url, _s) = start(10 * 1024, true, 0).await;
+    let m = mgr(&tempdir()).await;
+    let rec = std::sync::Arc::new(RecordingActions::default());
+    m.set_post_actions(rec.clone());
+    set_schedule(&m, None, "command:echo done").await;
+    let id = m.add(AddRequest { file_name: Some("a.bin".into()), ..req(&url) }).await.unwrap();
+    wait_for(&m, id, Status::Completed).await;
+    for _ in 0..100 {
+        if !rec.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(*rec.0.lock().unwrap(), vec![AfterFinish::Command("echo done".into())]);
+}

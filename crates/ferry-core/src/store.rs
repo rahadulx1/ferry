@@ -156,6 +156,13 @@ impl Store {
         for stmt in SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             sqlx::query(stmt).execute(&pool).await?;
         }
+        // databases created before external downloads existed lack these columns
+        let cols: Vec<String> =
+            sqlx::query("PRAGMA table_info(downloads)").fetch_all(&pool).await?.iter().map(|r| r.get("name")).collect();
+        if !cols.iter().any(|c| c == "kind") {
+            sqlx::query("ALTER TABLE downloads ADD COLUMN kind TEXT NOT NULL DEFAULT 'http'").execute(&pool).await?;
+            sqlx::query("ALTER TABLE downloads ADD COLUMN kind_opts TEXT").execute(&pool).await?;
+        }
         Ok(Self { pool })
     }
 
@@ -290,6 +297,29 @@ impl Store {
         sqlx::query("UPDATE downloads SET downloaded=?, size=COALESCE(?, size) WHERE id=?")
             .bind(downloaded as i64)
             .bind(size.map(|s| s as i64))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// How a download is run: `http` (the segment engine) or an external runner's name,
+    /// plus that runner's saved options.
+    pub async fn kind(&self, id: i64) -> Result<(String, Option<String>)> {
+        let r = sqlx::query("SELECT kind, kind_opts FROM downloads WHERE id=?").bind(id).fetch_optional(&self.pool).await?;
+        r.map(|r| (r.get("kind"), r.get("kind_opts"))).ok_or(Error::NotFound(id))
+    }
+
+    pub async fn set_kind(&self, id: i64, kind: &str, opts: Option<&str>) -> Result<()> {
+        sqlx::query("UPDATE downloads SET kind=?, kind_opts=? WHERE id=?").bind(kind).bind(opts).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Point a download at the file it really produced.
+    pub async fn set_file(&self, id: i64, file_name: &str, save_path: &str) -> Result<()> {
+        sqlx::query("UPDATE downloads SET file_name=?, save_path=? WHERE id=?")
+            .bind(file_name)
+            .bind(save_path)
             .bind(id)
             .execute(&self.pool)
             .await?;
