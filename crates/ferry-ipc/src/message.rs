@@ -48,8 +48,35 @@ pub enum Request {
     YtInfo { url: String, cookies_from_browser: Option<String> },
     /// Add a YouTube download (one per selected playlist item).
     AddYoutube(YtParams),
+    /// Crawl a page and list (and optionally add) the files it links to.
+    Grab(GrabParams),
     /// Check for a newer yt-dlp now (the service also checks daily) and install it.
     YtUpdate { force: bool },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GrabParams {
+    pub url: String,
+    pub depth: u32,
+    pub extensions: Vec<String>,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    /// Follow links to other hosts too (default: stay on the start page's host).
+    pub other_hosts: bool,
+    pub max_pages: Option<usize>,
+    pub max_files: Option<usize>,
+    /// Add every file found (otherwise this is only a preview).
+    pub add: bool,
+    /// Options for the added downloads (`add` only; `params.url` is ignored).
+    pub params: AddParams,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrabFile {
+    pub url: String,
+    pub file_name: String,
+    pub found_on: String,
 }
 
 /// `format` is one of `mp4-best`, `mp4-compatible`, `mp4-<height>`, `mp3-best`, `mp3-320`, `audio-original`.
@@ -107,6 +134,7 @@ pub enum Response {
     Added { id: i64 },
     AddedMany { ids: Vec<i64>, failed: Vec<FailedAdd> },
     Text { text: String },
+    Grabbed { files: Vec<GrabFile>, pages_crawled: usize, truncated: bool, added: Vec<i64>, failed: Vec<FailedAdd> },
     /// `yt-dlp -J` digest for the quality picker (see ferry-yt `VideoInfo`).
     YtInfo { info: serde_json::Value },
     Downloads { downloads: Vec<DownloadInfo> },

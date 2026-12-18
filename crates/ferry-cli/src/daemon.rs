@@ -1,5 +1,5 @@
 use ferry_core::{AddRequest, Event, Manager, Status};
-use ferry_ipc::{YtParams, AddParams, DownloadInfo, EventMsg, FailedAdd, Handler, Request, Response, ServerHandle, PROTOCOL_VERSION};
+use ferry_ipc::{GrabFile, YtParams, AddParams, DownloadInfo, EventMsg, FailedAdd, Handler, Request, Response, ServerHandle, PROTOCOL_VERSION};
 use futures_util::future::BoxFuture;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -98,6 +98,31 @@ impl Handler for CoreHandler {
                     Request::AddBatch { pattern, params } => many(m.add_pattern(&pattern, to_add(params)).await?),
                     Request::Import { text, params } => many(m.import_list(&text, to_add(params)).await?),
                     Request::Export => Response::Text { text: m.export_list().await? },
+                    Request::Grab(g) => {
+                        let opts = ferry_core::grabber::GrabOptions {
+                            depth: g.depth,
+                            same_host: !g.other_hosts,
+                            extensions: g.extensions,
+                            include: g.include,
+                            exclude: g.exclude,
+                            max_pages: g.max_pages.unwrap_or(200),
+                            max_files: g.max_files.unwrap_or(10_000),
+                            ..Default::default()
+                        };
+                        let found = m.grab(&g.url, opts).await?;
+                        let out = if g.add {
+                            m.add_many(found.files.iter().map(|f| f.url.clone()).collect(), to_add(g.params)).await
+                        } else {
+                            Default::default()
+                        };
+                        Response::Grabbed {
+                            files: found.files.into_iter().map(|f| GrabFile { url: f.url, file_name: f.file_name, found_on: f.found_on }).collect(),
+                            pages_crawled: found.pages_crawled,
+                            truncated: found.truncated,
+                            added: out.ids,
+                            failed: out.failed.into_iter().map(|(url, error)| FailedAdd { url, error }).collect(),
+                        }
+                    }
                     Request::YtInfo { url, cookies_from_browser } => {
                         let info = yt.info(&url, cookies_from_browser.as_deref()).await.map_err(yt_err)?;
                         Response::YtInfo { info: serde_json::to_value(info).map_err(|e| yt_err(e.into_yt()))? }

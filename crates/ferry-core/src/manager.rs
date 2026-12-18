@@ -320,6 +320,15 @@ impl Manager {
         Ok(())
     }
 
+    /// Crawl a start page and list the files it links to (a preview: nothing is added).
+    /// Add the ones you want with `add_many`.
+    pub async fn grab(&self, start: &str, mut opts: crate::grabber::GrabOptions) -> Result<crate::grabber::GrabResult> {
+        let s = self.settings();
+        opts.net.proxy = opts.net.proxy.or(s.proxy);
+        opts.net.user_agent = opts.net.user_agent.or(s.user_agent);
+        crate::grabber::grab(start, &opts).await
+    }
+
     /// Add each URL using `template` for everything except the URL and file name.
     pub async fn add_many(&self, urls: Vec<String>, template: AddRequest) -> BatchOutcome {
         let mut out = BatchOutcome::default();

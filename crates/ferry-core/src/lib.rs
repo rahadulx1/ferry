@@ -7,6 +7,7 @@ pub mod download;
 pub mod error;
 pub mod external;
 pub mod ftp;
+pub mod grabber;
 pub mod hosts;
 pub mod limiter;
 pub mod manager;

@@ -299,3 +299,30 @@ echo "ferry-file:$file""#,
     let o = ferry_async(&dir, &["yt", "https://www.youtube.com/watch?v=v1", "--format", "weird"]).await;
     assert!(!o.status.success());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grab_previews_and_adds() {
+    let file_url = http().await;
+    let html = format!(r#"<html><a href="{file_url}">get</a> <a href="/other.pdf">pdf</a> <a href="/sub/">sub</a></html>"#);
+    let app = Router::new()
+        .route("/", get(move || async move { ([(header::CONTENT_TYPE, "text/html")], html) }))
+        .route("/sub/", get(|| async { ([(header::CONTENT_TYPE, "text/html")], r#"<a href="/deep.bin">d</a>"#) }));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = format!("http://{}/", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    let (dir, dl) = (tmp("grab"), tmp("grab-dl"));
+    let _d = start_daemon(&dir, &dl).await;
+    let o = ferry_async(&dir, &["grab", &site, "--depth", "0", "--ext", "bin,pdf"]).await;
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = text(&o);
+    assert!(out.contains("file.bin") && out.contains("other.pdf"), "{out}");
+    assert!(!out.contains("deep.bin"), "depth 0 does not enter /sub/: {out}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("2 file(s)"), "{}", String::from_utf8_lossy(&o.stderr));
+    // nothing was added by a preview
+    assert_eq!(text(&ferry_async(&dir, &["list", "--json"]).await).trim(), "[]");
+
+    let o = ferry_async(&dir, &["grab", &site, "--depth", "1", "--ext", "bin", "--add"]).await;
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    wait_status(&dir, 1, "completed").await;
+}

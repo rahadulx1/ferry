@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use ferry_cli::format::{human, parse_rate, table};
-use ferry_ipc::{endpoint_path, AddParams, Client, EventMsg, Request, Response, YtParams};
+use ferry_ipc::{endpoint_path, GrabParams, AddParams, Client, EventMsg, Request, Response, YtParams};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -39,6 +39,34 @@ enum Cmd {
     },
     /// Write all download URLs as a list (to FILE, or stdout)
     Export { file: Option<PathBuf> },
+    /// Crawl a page and list the files it links to (add them all with --add)
+    Grab {
+        url: String,
+        /// Page hops to follow from the start page (0 = only the start page)
+        #[arg(long, default_value_t = 1)]
+        depth: u32,
+        /// Only these file extensions, comma separated (e.g. zip,pdf)
+        #[arg(long, value_delimiter = ',')]
+        ext: Vec<String>,
+        /// Only URLs matching this glob (`*`, `?`); repeatable
+        #[arg(long)]
+        include: Vec<String>,
+        /// Skip URLs matching this glob; repeatable
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Also follow links to other hosts
+        #[arg(long)]
+        other_hosts: bool,
+        #[arg(long)]
+        max_pages: Option<usize>,
+        #[arg(long)]
+        max_files: Option<usize>,
+        /// Add every file found instead of only listing them
+        #[arg(long)]
+        add: bool,
+        #[command(flatten)]
+        opts: AddOpts,
+    },
     /// Download a YouTube video or playlist (needs the yt-dlp and Deno components)
     Yt {
         url: String,
@@ -231,6 +259,36 @@ async fn run(cli: Cli) -> Res<()> {
                 match file {
                     Some(f) => std::fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()))?,
                     None => print!("{text}"),
+                }
+            }
+        }
+        Cmd::Grab { url, depth, ext, include, exclude, other_hosts, max_pages, max_files, add, opts } => {
+            let params = opts.params(String::new(), None)?;
+            let r = connect(&dir)
+                .await?
+                .request(&Request::Grab(GrabParams {
+                    url,
+                    depth,
+                    extensions: ext,
+                    include,
+                    exclude,
+                    other_hosts,
+                    max_pages,
+                    max_files,
+                    add,
+                    params,
+                }))
+                .await?;
+            if let Response::Grabbed { files, pages_crawled, truncated, added, failed } = r {
+                for f in &files {
+                    println!("{}", f.url);
+                }
+                eprintln!("{} file(s) found on {pages_crawled} page(s){}", files.len(), if truncated { " (stopped at a limit)" } else { "" });
+                if add {
+                    eprintln!("added {} download(s)", added.len());
+                    for f in failed {
+                        eprintln!("failed: {}: {}", f.url, f.error);
+                    }
                 }
             }
         }
