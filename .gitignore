@@ -2,3 +2,4 @@ target/
 .superpowers/
 *.ferry
 *.ferry.json
+.DS_Store
