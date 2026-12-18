@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "ferry-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ferry-cli",
  "ferry-core",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "ferry-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "clap_complete",
@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "ferry-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "ferry-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "interprocess",
@@ -1317,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "ferry-yt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ferry-core",
  "futures-util",

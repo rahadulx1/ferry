@@ -764,7 +764,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "ferry-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "clap",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "ferry-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "axum",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "ferry-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ferry-core",
  "ferry-ipc",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "ferry-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "interprocess",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "ferry-video"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "axum",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "ferry-yt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ferry-core",
  "futures-util",
