@@ -279,6 +279,7 @@ impl Manager {
     }
 
     async fn set_status(&self, id: i64, status: Status, error: Option<String>) -> Result<()> {
+        tracing::info!(id, status = status.as_str(), error = error.as_deref().unwrap_or(""), "download status");
         self.0.store.set_status(id, status, error.as_deref()).await?;
         self.emit(Event::Status { id, status, error });
         Ok(())

@@ -1,0 +1,186 @@
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::get;
+use axum::Router;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn body() -> Vec<u8> {
+    (0..600_000u32).map(|i| (i.wrapping_mul(131) >> 3) as u8).collect()
+}
+
+async fn serve(State(b): State<Arc<Vec<u8>>>, h: HeaderMap) -> Response {
+    let total = b.len();
+    let r = h.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|v| {
+        let (a, e) = v.strip_prefix("bytes=")?.split_once('-')?;
+        Some((a.parse::<usize>().ok()?, e.parse::<usize>().ok()?))
+    });
+    let base = Response::builder().header(header::ACCEPT_RANGES, "bytes").header(header::ETAG, "\"e\"");
+    match r {
+        Some((a, e)) => {
+            let e = e.min(total - 1);
+            base.status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_RANGE, format!("bytes {a}-{e}/{total}"))
+                .header(header::CONTENT_LENGTH, e - a + 1)
+                .body(Body::from(b[a..=e].to_vec()))
+                .unwrap()
+        }
+        None => base.header(header::CONTENT_LENGTH, total).body(Body::from(b.to_vec())).unwrap(),
+    }
+}
+
+async fn http() -> String {
+    let app = Router::new().route("/file.bin", get(serve)).with_state(Arc::new(body()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/file.bin", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    url
+}
+
+fn tmp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("fcli-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn ferry(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ferry")).arg("--data-dir").arg(dir).args(args).output().unwrap()
+}
+
+async fn ferry_async(dir: &Path, args: &[&str]) -> Output {
+    let (d, a): (PathBuf, Vec<String>) = (dir.to_path_buf(), args.iter().map(|s| s.to_string()).collect());
+    tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+        ferry(&d, &refs)
+    })
+    .await
+    .unwrap()
+}
+
+fn text(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+struct Daemon(Child);
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+    }
+}
+
+async fn start_daemon(dir: &Path, dl: &Path) -> Daemon {
+    std::fs::write(dir.join("settings.toml"), format!("download_dir = {:?}\n", dl.to_string_lossy())).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_ferry"))
+        .arg("--data-dir")
+        .arg(dir)
+        .arg("daemon")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let d = Daemon(child);
+    for _ in 0..100 {
+        if ferry_async(dir, &["status"]).await.status.success() {
+            return d;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("daemon did not come up");
+}
+
+async fn wait_status(dir: &Path, id: i64, want: &str) -> serde_json::Value {
+    for _ in 0..200 {
+        let o = ferry_async(dir, &["list", "--json"]).await;
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        if let Some(d) = v.as_array().unwrap().iter().find(|d| d["id"] == id) {
+            if d["status"] == want {
+                return d.clone();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("download {id} never became {want}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_work_end_to_end() {
+    let url = http().await;
+    let (dir, dl) = (tmp("e2e"), tmp("e2e-dl"));
+    let mut d = start_daemon(&dir, &dl).await;
+
+    // add + complete
+    let o = ferry_async(&dir, &["add", &url, "--name", "a.zip", "--limit", "10M", "--connections", "4"]).await;
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(text(&o).contains("added #1"));
+    let done = wait_status(&dir, 1, "completed").await;
+    assert_eq!(std::fs::read(done["save_path"].as_str().unwrap()).unwrap(), body());
+    assert!(done["save_path"].as_str().unwrap().contains("Compressed")); // categorised by extension
+
+    // add later -> paused, then resume
+    ferry_async(&dir, &["add", &url, "--name", "b.bin", "--later"]).await;
+    wait_status(&dir, 2, "paused").await;
+    assert!(ferry_async(&dir, &["resume", "2"]).await.status.success());
+    wait_status(&dir, 2, "completed").await;
+
+    // human table
+    let t = text(&ferry_async(&dir, &["list"]).await);
+    assert!(t.contains("a.zip") && t.contains("completed") && t.contains("100%"), "{t}");
+
+    // checksum failure surfaces as failed with an error
+    ferry_async(&dir, &["add", &url, "--name", "c.bin", "--checksum", "sha256:00"]).await;
+    let failed = wait_status(&dir, 3, "failed").await;
+    assert!(failed["error"].as_str().unwrap().contains("checksum"));
+
+    // global limit, pause --all, refresh, remove
+    assert!(ferry_async(&dir, &["limit", "1M"]).await.status.success());
+    assert!(ferry_async(&dir, &["pause", "--all"]).await.status.success());
+    assert!(ferry_async(&dir, &["refresh", "3", &url]).await.status.success());
+    assert!(ferry_async(&dir, &["remove", "1", "--delete-files"]).await.status.success());
+    assert!(!Path::new(done["save_path"].as_str().unwrap()).exists());
+
+    // bad input is rejected client-side
+    assert!(!ferry_async(&dir, &["add", &url, "--limit", "fast"]).await.status.success());
+    assert!(!ferry_async(&dir, &["pause"]).await.status.success());
+
+    // stop ends the daemon process
+    assert!(ferry_async(&dir, &["stop"]).await.status.success());
+    for _ in 0..100 {
+        if d.0.try_wait().unwrap().is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("daemon did not exit after `ferry stop`");
+}
+
+#[test]
+fn without_daemon_commands_explain_how_to_start_it() {
+    let dir = tmp("nodaemon");
+    let o = ferry(&dir, &["list"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("ferry daemon"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_resume_after_daemon_restart() {
+    let url = http().await;
+    let (dir, dl) = (tmp("restart"), tmp("restart-dl"));
+    {
+        let d = start_daemon(&dir, &dl).await;
+        ferry_async(&dir, &["add", &url, "--name", "r.bin", "--later"]).await;
+        wait_status(&dir, 1, "paused").await;
+        drop(d); // kill the daemon: not a clean shutdown
+    }
+    // the db keeps the row; a fresh daemon sees it
+    let _d2 = start_daemon(&dir, &dl).await;
+    let v = wait_status(&dir, 1, "paused").await;
+    assert_eq!(v["file_name"], "r.bin");
+    ferry_async(&dir, &["resume", "1"]).await;
+    let done = wait_status(&dir, 1, "completed").await;
+    assert_eq!(std::fs::read(done["save_path"].as_str().unwrap()).unwrap(), body());
+}

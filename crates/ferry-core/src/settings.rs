@@ -69,3 +69,18 @@ impl Settings {
         Ok(())
     }
 }
+
+/// Per-user app-data directory (`FERRY_DATA_DIR` overrides it).
+pub fn default_data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("FERRY_DATA_DIR") {
+        return PathBuf::from(d);
+    }
+    let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    if cfg!(target_os = "macos") {
+        home().join("Library/Application Support/Ferry")
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home()).join("Ferry")
+    } else {
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share")).join("ferry")
+    }
+}

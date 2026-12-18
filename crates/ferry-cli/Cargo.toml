@@ -1,0 +1,27 @@
+[package]
+name = "ferry-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferry_cli"
+
+[[bin]]
+name = "ferry"
+path = "src/main.rs"
+
+[dependencies]
+ferry-core = { path = "../ferry-core" }
+ferry-ipc = { path = "../ferry-ipc" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+
+[dev-dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }

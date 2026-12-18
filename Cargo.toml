@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ferry-core", "crates/ferry-ipc"]
+members = ["crates/ferry-core", "crates/ferry-ipc", "crates/ferry-cli"]
 
 [workspace.package]
 version = "0.1.0"
