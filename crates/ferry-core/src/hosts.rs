@@ -85,6 +85,12 @@ impl HostLimits {
         }
     }
 
+    /// Connection slots to `host` currently held.
+    pub fn in_use(&self, host: &str) -> usize {
+        let g = self.gate(host);
+        g.cap.load(Ordering::SeqCst).saturating_sub(g.sem.available_permits())
+    }
+
     pub fn cap(&self, host: &str) -> usize {
         self.gate(host).cap.load(Ordering::SeqCst)
     }
