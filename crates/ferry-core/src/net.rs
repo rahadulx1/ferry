@@ -1,5 +1,7 @@
 use crate::{Error, Result};
-use reqwest::{header, Client, RequestBuilder};
+use crate::digest::{Challenge, DigestState};
+use reqwest::{header, Client, RequestBuilder, Response};
+use std::sync::Arc;
 
 /// Per-download network settings. Headers are applied per request (not as client
 /// defaults) so reqwest strips Authorization/Cookie on cross-host redirects.
@@ -10,7 +12,11 @@ pub struct NetOptions {
     pub user_agent: Option<String>,
     /// Raw `Cookie` header value.
     pub cookies: Option<String>,
+    /// Site login. Sent as Basic up front; if the server answers 401 with a Digest
+    /// challenge (MD5 or SHA-256) the request is repeated with a Digest response.
     pub basic_auth: Option<(String, String)>,
+    /// Digest challenge and nonce counter, shared by clones so one download answers it once.
+    pub digest: Arc<DigestState>,
     /// `http://`, `https://` or `socks5://` proxy URL. `None` = system proxy settings.
     pub proxy: Option<String>,
 }
@@ -30,6 +36,41 @@ impl NetOptions {
             rb = rb.basic_auth(u, Some(p));
         }
         rb
+    }
+
+    /// Apply these options, send, and answer a Digest challenge if the server issues one.
+    pub async fn send(&self, rb: RequestBuilder) -> reqwest::Result<Response> {
+        let (client, req) = self.apply(rb).build_split();
+        let mut req = req?;
+        let creds = self.basic_auth.as_ref();
+        let uri = |r: &reqwest::Request| match r.url().query() {
+            Some(q) => format!("{}?{q}", r.url().path()),
+            None => r.url().path().to_owned(),
+        };
+        let sign = |r: &mut reqwest::Request| {
+            if let Some((u, p)) = creds {
+                if let Some(h) = self.digest.header(u, p, r.method().as_str(), &uri(r)) {
+                    if let Ok(v) = header::HeaderValue::from_str(&h) {
+                        r.headers_mut().insert(header::AUTHORIZATION, v);
+                    }
+                }
+            }
+        };
+        sign(&mut req);
+        let retry = creds.and_then(|_| req.try_clone());
+        let resp = client.execute(req).await?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(mut retry) = retry {
+                let offers: Vec<String> =
+                    resp.headers().get_all(header::WWW_AUTHENTICATE).iter().filter_map(|v| v.to_str().ok()).map(str::to_owned).collect();
+                if let Some(c) = Challenge::from_headers(&offers) {
+                    self.digest.set(c);
+                    sign(&mut retry);
+                    return client.execute(retry).await;
+                }
+            }
+        }
+        Ok(resp)
     }
 
     pub fn build_client(&self) -> Result<Client> {

@@ -218,6 +218,7 @@ impl Manager {
             cookies: req.cookies.clone(),
             basic_auth: req.basic_auth.clone(),
             proxy: settings.proxy.clone(),
+            ..Default::default()
         };
         if let Some(c) = &req.checksum {
             Checksum::parse(c)?; // reject a malformed checksum now, not after the download
@@ -537,6 +538,7 @@ impl Manager {
                 cookies: saved.cookies,
                 basic_auth: None, // site logins: the password lookup lives in the app layer (OS keychain)
                 proxy: s.proxy,
+                ..Default::default()
             },
             global_limiter: Some(self.0.limiter.clone()),
             speed_limit: ro.speed_limit,

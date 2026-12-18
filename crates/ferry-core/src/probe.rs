@@ -33,12 +33,18 @@ fn name_from_url(url: &str) -> String {
 
 /// Probe with HEAD, falling back to `GET Range: bytes=0-0`.
 pub async fn probe(client: &Client, url: &str, net: &NetOptions) -> Result<ProbeInfo> {
-    let head = net.apply(client.head(url)).send().await?;
+    if crate::ftp::is_ftp(url) {
+        return crate::ftp::probe(url, net).await;
+    }
+    if crate::ftp::is_ftps(url) {
+        return Err(crate::ftp::unsupported_ftps());
+    }
+    let head = net.send(client.head(url)).await?;
     let usable = head.status().is_success() && header_len(&head).is_some();
     let (resp, from_range) = if usable {
         (head, false)
     } else {
-        let r = net.apply(client.get(url).header(header::RANGE, "bytes=0-0")).send().await?;
+        let r = net.send(client.get(url).header(header::RANGE, "bytes=0-0")).await?;
         if !r.status().is_success() {
             return Err(Error::Status(r.status().as_u16()));
         }
