@@ -83,7 +83,13 @@ pub fn run() {
         ))
         .setup(|app| {
             let data_dir = default_data_dir();
-            let (manager, server, lock) = tauri::async_runtime::block_on(ferry_cli::daemon::start(&data_dir))?;
+            let (manager, server, lock, exit) = tauri::async_runtime::block_on(ferry_cli::daemon::start(&data_dir))?;
+            // a queue's "exit" after-finish action asks the whole app to quit
+            let quit = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                exit.notified().await;
+                quit.exit(0);
+            });
             forward_events(app.handle().clone(), manager.clone());
             app.manage(AppState {
                 manager,
